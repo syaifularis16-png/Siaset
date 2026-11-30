@@ -12,6 +12,7 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
+import * as XLSX from 'xlsx';
 import { apiFetch } from '../lib/api';
 import { SYSTEM_ROLES, type SystemRole, type UserInvite, type UserProfile } from '../types';
 
@@ -37,11 +38,13 @@ interface ParsedImportUser {
   error: string | null;
 }
 
-const DEFAULT_CSV_TEMPLATE = [
-  'nama,nisn,nis,tempat_lahir,tanggal_lahir,username,password',
-  'Ahmad Fauzi,0081234567,2024001,Lamongan,2008-05-14,ahmad.fauzi,siswa123',
-  'Siti Aisyah,0087654321,2024002,Lamongan,2008-09-21,siti.aisyah,siswa123',
-].join('\n');
+const EXCEL_TEMPLATE_ROWS: string[][] = [
+  ['nama', 'nisn', 'nis', 'tempat_lahir', 'tanggal_lahir', 'username', 'password'],
+  ['Ahmad Fauzi', '0081234567', '2024001', 'Lamongan', '2008-05-14', 'ahmad.fauzi', 'siswa123'],
+  ['Siti Aisyah', '0087654321', '2024002', 'Lamongan', '2008-09-21', 'siti.aisyah', 'siswa123'],
+];
+
+const DEFAULT_IMPORT_SAMPLE = EXCEL_TEMPLATE_ROWS.map((row) => row.join('\t')).join('\n');
 
 function sanitizeUsernameClient(raw: string): string {
   return raw
@@ -218,7 +221,7 @@ export const UsersTab: React.FC<UsersTabProps> = ({
 
   // Bulk Import State
   const [importOpen, setImportOpen] = useState(false);
-  const [importText, setImportText] = useState(DEFAULT_CSV_TEMPLATE);
+  const [importText, setImportText] = useState(DEFAULT_IMPORT_SAMPLE);
   const [importRole, setImportRole] = useState<SystemRole>('siswa');
   const [importUnit, setImportUnit] = useState('');
   const [importActive, setImportActive] = useState(true);
@@ -389,31 +392,83 @@ export const UsersTab: React.FC<UsersTabProps> = ({
     }
   };
 
-  const handleImportFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImportFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setImportText(reader.result);
+    const lowerName = file.name.toLowerCase();
+
+    try {
+      if (lowerName.endsWith('.xlsx') || lowerName.endsWith('.xls')) {
+        const buffer = await file.arrayBuffer();
+        const workbook = XLSX.read(buffer, { type: 'array', cellDates: false });
+        const firstSheetName = workbook.SheetNames[0];
+        if (!firstSheetName) {
+          onNotify('File Excel tidak memiliki lembar kerja (sheet).', 'error');
+          return;
+        }
+        const sheet = workbook.Sheets[firstSheetName];
+        const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+          header: 1,
+          raw: false,
+          defval: '',
+        });
+        const tsvLines = rows
+          .map((row) =>
+            row
+              .map((cell) =>
+                String(cell ?? '')
+                  .replace(/[\r\n\t]+/g, ' ')
+                  .trim()
+              )
+          )
+          .filter((row) => row.some((cell) => cell.length > 0))
+          .map((row) => row.join('\t'));
+
+        if (tsvLines.length === 0) {
+          onNotify('Data pada file Excel masih kosong.', 'error');
+          return;
+        }
+        setImportText(tsvLines.join('\n'));
+        setImportResult(null);
+      } else {
+        const text = await file.text();
+        setImportText(text);
         setImportResult(null);
       }
-    };
-    reader.readAsText(file);
+    } catch {
+      onNotify('Gagal membaca file. Pastikan format Excel (.xlsx/.xls) atau CSV valid.', 'error');
+    } finally {
+      e.target.value = '';
+    }
   };
 
   const handleDownloadTemplate = () => {
-    const blob = new Blob([`\uFEFF${DEFAULT_CSV_TEMPLATE}\n`], {
-      type: 'text/csv;charset=utf-8;',
-    });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'template_import_user.csv';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+    const worksheet = XLSX.utils.aoa_to_sheet(EXCEL_TEMPLATE_ROWS);
+    worksheet['!cols'] = [
+      { wch: 24 },
+      { wch: 15 },
+      { wch: 13 },
+      { wch: 18 },
+      { wch: 15 },
+      { wch: 18 },
+      { wch: 15 },
+    ];
+
+    // Enforce text formatting on sample data rows so leading zeros (e.g. NISN) and dates stay exact in Excel
+    for (let r = 1; r < EXCEL_TEMPLATE_ROWS.length; r++) {
+      for (let c = 0; c < EXCEL_TEMPLATE_ROWS[r].length; c++) {
+        const cellAddress = XLSX.utils.encode_cell({ r, c });
+        const cell = worksheet[cellAddress];
+        if (cell) {
+          cell.t = 's';
+          cell.z = '@';
+        }
+      }
+    }
+
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, worksheet, 'Import User');
+    XLSX.writeFile(workbook, 'template_import_user.xlsx');
   };
 
   const handleBulkImport = async (e: React.FormEvent) => {
@@ -1018,22 +1073,22 @@ export const UsersTab: React.FC<UsersTabProps> = ({
 
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <label className="block text-xs font-medium text-slate-700">
-                  Unggah File .CSV / .TSV atau Tempel Data dari Excel
+                  Unggah File Excel (.xlsx / .xls) atau Tempel Data dari Excel
                 </label>
                 <button
                   type="button"
                   onClick={handleDownloadTemplate}
-                  className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-indigo-600 inline-flex items-center gap-1.5 cursor-pointer self-start sm:self-auto"
+                  className="px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-xs font-semibold text-emerald-700 inline-flex items-center gap-1.5 cursor-pointer self-start sm:self-auto"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  Unduh Template CSV
+                  Unduh Template Excel (.xlsx)
                 </button>
               </div>
 
               <div>
                 <input
                   type="file"
-                  accept=".csv,.tsv,.txt,text/csv,text/plain"
+                  accept=".xlsx,.xls,.csv,.tsv,.txt,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv,text/plain"
                   onChange={handleImportFileUpload}
                   className="block w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100 mb-2.5"
                 />
@@ -1044,12 +1099,12 @@ export const UsersTab: React.FC<UsersTabProps> = ({
                     setImportText(e.target.value);
                     setImportResult(null);
                   }}
-                  placeholder="nama,nisn,nis,tempat_lahir,tanggal_lahir,username,password"
+                  placeholder="nama	nisn	nis	tempat_lahir	tanggal_lahir	username	password"
                   className="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-xs font-mono"
                 />
                 <p className="text-[11px] text-slate-400 mt-1">
-                  Mendukung pemisah koma (,), titik koma (;) dari Excel Indonesia, maupun salin-tempel
-                  langsung dari baris Excel/Spreadsheet (Tab). Maksimal 100 user per proses.
+                  Mendukung unggah file Excel (.xlsx / .xls), file CSV, maupun salin-tempel langsung
+                  dari baris Excel/Spreadsheet. Maksimal 100 user per proses.
                 </p>
               </div>
 
