@@ -35,6 +35,10 @@ export interface UserProfile {
   role: SystemRole;
   unit: string;
   idNumber: string;
+  nisn?: string;
+  nis?: string;
+  birthPlace?: string;
+  birthDate?: string;
   bio: string;
   active: boolean;
   createdAt: string;

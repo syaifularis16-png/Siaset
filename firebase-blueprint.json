@@ -28,6 +28,22 @@
           "type": "string",
           "maxLength": 40
         },
+        "nisn": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "nis": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "birthPlace": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "birthDate": {
+          "type": "string",
+          "maxLength": 20
+        },
         "bio": {
           "type": "string",
           "maxLength": 240

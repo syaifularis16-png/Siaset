@@ -1,4 +1,10 @@
-import type { AppDataSnapshot, BrandingSettings, UserPrivateInfo, UserProfile } from '../types';
+import type {
+  AppDataSnapshot,
+  BrandingSettings,
+  SystemRole,
+  UserPrivateInfo,
+  UserProfile,
+} from '../types';
 import {
   fetchFirestoreSnapshot,
   getFirestoreBranding,
@@ -68,12 +74,12 @@ export const authApi = {
       throw new ApiError(formatApiError(err, 'Gagal memperbarui profil.'), 400);
     }
   },
-  fetchSnapshot: async (isAdminOverride?: boolean): Promise<AppDataSnapshot> => {
+  fetchSnapshot: async (roleOrIsAdmin?: boolean | SystemRole): Promise<AppDataSnapshot> => {
     const uid = auth.currentUser?.uid;
     if (!uid) {
       throw new ApiError('Sesi belum aktif.', 401);
     }
-    return fetchFirestoreSnapshot(uid, Boolean(isAdminOverride));
+    return fetchFirestoreSnapshot(uid, roleOrIsAdmin ?? false);
   },
 };
 

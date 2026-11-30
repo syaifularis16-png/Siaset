@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { ArrowLeft, Eye, EyeOff, LogOut } from 'lucide-react';
 import {
   completeSelfRegistration,
+  prefetchUsernameEnvelope,
   registerWithUsernamePassword,
   signInAndResolveSession,
   signOutFirebase,
@@ -71,6 +72,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       setError(initialNotice);
     }
   }, [initialNotice]);
+
+  React.useEffect(() => {
+    if (mode !== 'login' || onboardingUser) return;
+    const trimmed = identifier.trim();
+    if (trimmed.length < 3 || trimmed.includes('@')) return;
+    const timer = setTimeout(() => {
+      prefetchUsernameEnvelope(trimmed);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [identifier, mode, onboardingUser]);
 
   const resetErrors = () => {
     setError(null);
@@ -474,6 +485,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   autoComplete="username"
                   value={identifier}
                   onChange={(e) => setIdentifier(e.target.value)}
+                  onBlur={() => prefetchUsernameEnvelope(identifier)}
                   placeholder="admin"
                   className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-slate-300 text-sm text-slate-900 placeholder-slate-400 focus:outline-none focus:border-slate-900"
                 />

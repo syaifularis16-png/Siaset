@@ -29,6 +29,10 @@ interface StoredUser {
   role: SystemRole;
   unit: string;
   idNumber: string;
+  nisn?: string;
+  nis?: string;
+  birthPlace?: string;
+  birthDate?: string;
   bio: string;
   email: string;
   phone: string;
@@ -237,6 +241,10 @@ function toUserProfile(u: StoredUser): UserProfile {
     role: u.role,
     unit: u.unit,
     idNumber: u.idNumber,
+    nisn: u.nisn ?? '',
+    nis: u.nis ?? '',
+    birthPlace: u.birthPlace ?? '',
+    birthDate: u.birthDate ?? '',
     bio: u.bio,
     active: u.active,
     createdAt: u.createdAt,
@@ -1077,6 +1085,92 @@ export async function handleLocalApiRequest<T>(
   }
 
   // --- USERS ---
+  if (path === '/api/users/import' && m === 'POST') {
+    const current = requireLocalAuth(state, token);
+    requireLocalAdmin(current);
+    const rawItems = Array.isArray(body.items) ? body.items : [];
+    if (rawItems.length === 0) {
+      throw localHttpError('Tidak ada data user yang akan diimpor.', 400);
+    }
+    if (rawItems.length > 100) {
+      throw localHttpError('Maksimal 100 user per sekali impor.', 400);
+    }
+    const defaultRoleRaw = String(body.defaultRole || 'siswa') as SystemRole;
+    const defaultRole: SystemRole = ALLOWED_ROLES.has(defaultRoleRaw) ? defaultRoleRaw : 'siswa';
+    const defaultUnit = clampStr(body.defaultUnit, 60);
+    const defaultActive = body.active !== false;
+
+    const errors: string[] = [];
+    let importedCount = 0;
+
+    for (let i = 0; i < rawItems.length; i++) {
+      const rowNum = i + 1;
+      const item = (rawItems[i] && typeof rawItems[i] === 'object' ? rawItems[i] : {}) as Record<
+        string,
+        unknown
+      >;
+      const displayName = clampStr(item.displayName, 80);
+      const nisn = clampStr(item.nisn, 30);
+      const nis = clampStr(item.nis, 30);
+      const birthPlace = clampStr(item.birthPlace, 60);
+      const birthDate = clampStr(item.birthDate, 20);
+      const username = sanitizeUsername(item.username);
+      const password = typeof item.password === 'string' ? item.password.trim() : '';
+      const rawRole = String(item.role || '').trim().toLowerCase() as SystemRole;
+      const itemRole: SystemRole = ALLOWED_ROLES.has(rawRole) ? rawRole : defaultRole;
+      const unit = clampStr(item.unit, 60) || defaultUnit;
+      const idNumber = clampStr(item.idNumber, 40) || nis || nisn;
+
+      if (!displayName) {
+        errors.push(`Baris ${rowNum}: Nama lengkap wajib diisi.`);
+        continue;
+      }
+      if (!username) {
+        errors.push(`Baris ${rowNum} (${displayName}): Username tidak valid atau kosong.`);
+        continue;
+      }
+      if (password.length < 6) {
+        errors.push(`Baris ${rowNum} (${displayName}): Password minimal 6 karakter.`);
+        continue;
+      }
+      if (state.users.some((u) => u.username === username)) {
+        errors.push(`Baris ${rowNum} (${displayName}): Username "@${username}" sudah terdaftar.`);
+        continue;
+      }
+
+      state.users.push({
+        uid: genId(),
+        username,
+        passwordHash: await hashPassword(password),
+        displayName,
+        role: itemRole,
+        unit,
+        idNumber,
+        nisn,
+        nis,
+        birthPlace,
+        birthDate,
+        bio: '',
+        email: `${username}@sipalak.smkn1sambeng.local`,
+        phone: '',
+        active: defaultActive,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      importedCount++;
+    }
+
+    if (importedCount > 0) {
+      writeDb(state, 'users');
+    }
+    return {
+      ok: importedCount > 0,
+      importedCount,
+      skippedCount: rawItems.length - importedCount,
+      errors,
+    } as T;
+  }
+
   if (path === '/api/users' && m === 'POST') {
     const current = requireLocalAuth(state, token);
     requireLocalAdmin(current);
@@ -1096,6 +1190,11 @@ export async function handleLocalApiRequest<T>(
     if (state.users.some((u) => u.username === username)) {
       throw localHttpError(`Username @${username} sudah digunakan oleh akun lain.`, 409);
     }
+    const nisn = clampStr(body.nisn, 30);
+    const nis = clampStr(body.nis, 30);
+    const birthPlace = clampStr(body.birthPlace, 60);
+    const birthDate = clampStr(body.birthDate, 20);
+    const idNumber = clampStr(body.idNumber, 40) || nis || nisn;
     const uid = genId();
     const newUser: StoredUser = {
       uid,
@@ -1104,7 +1203,11 @@ export async function handleLocalApiRequest<T>(
       displayName,
       role,
       unit: clampStr(body.unit, 60),
-      idNumber: clampStr(body.idNumber, 40),
+      idNumber,
+      nisn,
+      nis,
+      birthPlace,
+      birthDate,
       bio: clampStr(body.bio, 240),
       email: clampStr(body.email, 120).toLowerCase(),
       phone: clampStr(body.phone, 30),
@@ -1148,11 +1251,21 @@ export async function handleLocalApiRequest<T>(
       }
       existing.passwordHash = await hashPassword(newPassword);
     }
+    const nisn = body.nisn !== undefined ? clampStr(body.nisn, 30) : existing.nisn ?? '';
+    const nis = body.nis !== undefined ? clampStr(body.nis, 30) : existing.nis ?? '';
+    const birthPlace =
+      body.birthPlace !== undefined ? clampStr(body.birthPlace, 60) : existing.birthPlace ?? '';
+    const birthDate =
+      body.birthDate !== undefined ? clampStr(body.birthDate, 20) : existing.birthDate ?? '';
     existing.displayName = clampStr(body.displayName, 80) || existing.displayName;
     existing.username = nextUsername;
     existing.role = role;
     existing.unit = clampStr(body.unit, 60);
-    existing.idNumber = clampStr(body.idNumber, 40);
+    existing.idNumber = clampStr(body.idNumber, 40) || nis || nisn;
+    existing.nisn = nisn;
+    existing.nis = nis;
+    existing.birthPlace = birthPlace;
+    existing.birthDate = birthDate;
     existing.bio = clampStr(body.bio, 240);
     existing.active = active;
     existing.updatedAt = nowIso;

@@ -14,6 +14,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromCache,
   getDocs,
   onSnapshot,
   query,
@@ -24,6 +25,7 @@ import {
   where,
   writeBatch,
   type DocumentData,
+  type DocumentReference,
   type Unsubscribe,
 } from 'firebase/firestore';
 import {
@@ -180,8 +182,129 @@ async function decryptEmailEnvelope(
 }
 
 const USERNAME_EMAIL_CACHE_PREFIX = 'sipalak_uemail:';
+const BRANDING_CACHE_KEY = 'sipalak_branding_cache_v1';
+const SESSION_CACHE_PREFIX = 'sipalak_session_v1:';
+const SNAPSHOT_CACHE_PREFIX = 'sipalak_snapshot_v1:';
 const roleCache = new Map<string, SystemRole>();
 const inFlightSessions = new Map<string, Promise<SessionResolution>>();
+
+export function getCachedBranding(): BrandingSettings | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const raw = window.localStorage.getItem(BRANDING_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<BrandingSettings>;
+    if (!parsed || typeof parsed.appName !== 'string') return null;
+    return {
+      appName: resolveBrandingAppName(parsed.appName),
+      appSubtitle: clampStr(parsed.appSubtitle, 120) || DEFAULT_BRANDING.appSubtitle,
+      schoolName: clampStr(parsed.schoolName, 100) || DEFAULT_BRANDING.schoolName,
+      logoDataUrl: typeof parsed.logoDataUrl === 'string' ? parsed.logoDataUrl : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function setCachedBranding(branding: BrandingSettings): void {
+  try {
+    if (typeof window === 'undefined') return;
+    window.localStorage.setItem(BRANDING_CACHE_KEY, JSON.stringify(branding));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function getCachedSession(
+  uid: string
+): { profile: UserProfile; privateInfo: UserPrivateInfo } | null {
+  try {
+    if (typeof window === 'undefined' || !uid) return null;
+    const raw = window.localStorage.getItem(`${SESSION_CACHE_PREFIX}${uid}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      profile?: UserProfile;
+      privateInfo?: UserPrivateInfo;
+    };
+    if (
+      !parsed?.profile ||
+      parsed.profile.uid !== uid ||
+      parsed.profile.active === false ||
+      !parsed.privateInfo ||
+      parsed.privateInfo.uid !== uid
+    ) {
+      return null;
+    }
+    return { profile: parsed.profile, privateInfo: parsed.privateInfo };
+  } catch {
+    return null;
+  }
+}
+
+export function setCachedSession(
+  uid: string,
+  profile: UserProfile,
+  privateInfo: UserPrivateInfo
+): void {
+  try {
+    if (typeof window === 'undefined' || !uid) return;
+    window.localStorage.setItem(
+      `${SESSION_CACHE_PREFIX}${uid}`,
+      JSON.stringify({ profile, privateInfo })
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function clearCachedSession(uid: string): void {
+  try {
+    if (typeof window === 'undefined' || !uid) return;
+    window.localStorage.removeItem(`${SESSION_CACHE_PREFIX}${uid}`);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getCachedSnapshot(uid: string): AppDataSnapshot | null {
+  try {
+    if (typeof window === 'undefined' || !uid) return null;
+    const raw = window.localStorage.getItem(`${SNAPSHOT_CACHE_PREFIX}${uid}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AppDataSnapshot>;
+    if (!parsed || !Array.isArray(parsed.assets)) return null;
+    return {
+      assets: Array.isArray(parsed.assets) ? parsed.assets : [],
+      loans: Array.isArray(parsed.loans) ? parsed.loans : [],
+      assetLocks: Array.isArray(parsed.assetLocks) ? parsed.assetLocks : [],
+      schedules: Array.isArray(parsed.schedules) ? parsed.schedules : [],
+      maintenances: Array.isArray(parsed.maintenances) ? parsed.maintenances : [],
+      attendances: Array.isArray(parsed.attendances) ? parsed.attendances : [],
+      users: Array.isArray(parsed.users) ? parsed.users : [],
+      invites: Array.isArray(parsed.invites) ? parsed.invites : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function setCachedSnapshot(uid: string, snapshot: AppDataSnapshot): void {
+  try {
+    if (typeof window === 'undefined' || !uid) return;
+    window.localStorage.setItem(`${SNAPSHOT_CACHE_PREFIX}${uid}`, JSON.stringify(snapshot));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function clearCachedSnapshot(uid: string): void {
+  try {
+    if (typeof window === 'undefined' || !uid) return;
+    window.localStorage.removeItem(`${SNAPSHOT_CACHE_PREFIX}${uid}`);
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 function getCachedUsernameEmail(usernameKey: string): string | null {
   try {
@@ -253,6 +376,10 @@ function mapUserProfileDoc(id: string, data: DocumentData): UserProfile {
     role: ALLOWED_ROLES.has(data.role as SystemRole) ? (data.role as SystemRole) : 'pengguna',
     unit: typeof data.unit === 'string' ? data.unit : '',
     idNumber: typeof data.idNumber === 'string' ? data.idNumber : '',
+    nisn: typeof data.nisn === 'string' ? data.nisn : '',
+    nis: typeof data.nis === 'string' ? data.nis : '',
+    birthPlace: typeof data.birthPlace === 'string' ? data.birthPlace : '',
+    birthDate: typeof data.birthDate === 'string' ? data.birthDate : '',
     bio: typeof data.bio === 'string' ? data.bio : '',
     active: data.active !== false,
     createdAt: toIsoString(data.createdAt),
@@ -436,9 +563,13 @@ function requireCurrentUser(): User {
 }
 
 async function getCurrentUserRole(uid: string): Promise<SystemRole> {
-  const email = (auth.currentUser?.email || '').toLowerCase();
+  const current = auth.currentUser;
+  if (!current || current.uid !== uid) {
+    throw new Error('Sesi belum aktif. Silakan masuk terlebih dahulu.');
+  }
+  const email = (current.email || '').toLowerCase();
   const isVerifiedBootstrapAdmin = Boolean(
-    auth.currentUser?.emailVerified && BOOTSTRAP_ADMIN_EMAILS.has(email)
+    current.emailVerified && BOOTSTRAP_ADMIN_EMAILS.has(email)
   );
   if (isVerifiedBootstrapAdmin) {
     roleCache.set(uid, 'admin');
@@ -468,6 +599,9 @@ async function getCurrentUserRole(uid: string): Promise<SystemRole> {
     roleCache.set(uid, 'pengguna');
     return 'pengguna';
   } catch (err) {
+    if (!auth.currentUser || auth.currentUser.uid !== uid) {
+      throw new Error('Sesi belum aktif. Silakan masuk terlebih dahulu.');
+    }
     handleFirestoreError(err, OperationType.GET, userPath);
   }
 }
@@ -477,10 +611,39 @@ export async function signInWithGoogle(): Promise<User> {
   return res.user;
 }
 
-async function resolveUsernameLoginEmail(usernameKey: string, password: string): Promise<string> {
+const prefetchedUsernameKeys = new Set<string>();
+
+async function getDocCacheFirst(ref: DocumentReference<DocumentData>) {
+  try {
+    const cached = await getDocFromCache(ref);
+    if (cached.exists()) return cached;
+  } catch {
+    // Cache miss
+  }
+  return getDoc(ref);
+}
+
+export function prefetchUsernameEnvelope(identifier: string): void {
+  const raw = identifier.trim();
+  if (!raw || raw.includes('@')) return;
+  const usernameKey = sanitizeUsername(raw);
+  if (!usernameKey || usernameKey.length < 2) return;
+  if (getCachedUsernameEmail(usernameKey) || prefetchedUsernameKeys.has(usernameKey)) return;
+  prefetchedUsernameKeys.add(usernameKey);
+  void getDoc(doc(db, 'username_auth', usernameKey)).catch(() => {
+    prefetchedUsernameKeys.delete(usernameKey);
+  });
+}
+
+async function resolveUsernameLoginEmail(
+  usernameKey: string,
+  password: string,
+  forceServer = false
+): Promise<string> {
+  const ref = doc(db, 'username_auth', usernameKey);
   let envSnap;
   try {
-    envSnap = await getDoc(doc(db, 'username_auth', usernameKey));
+    envSnap = forceServer ? await getDoc(ref) : await getDocCacheFirst(ref);
   } catch (err) {
     handleFirestoreError(err, OperationType.GET, `username_auth/${usernameKey}`);
   }
@@ -495,6 +658,9 @@ async function resolveUsernameLoginEmail(usernameKey: string, password: string):
       encryptedEmail: String(envData.encryptedEmail ?? ''),
     });
   } catch {
+    if (!forceServer && envSnap.metadata?.fromCache) {
+      return resolveUsernameLoginEmail(usernameKey, password, true);
+    }
     throw new Error('Nama pengguna atau kata sandi salah.');
   }
 }
@@ -532,7 +698,7 @@ export async function signInWithUsernameOrEmail(
       // Verify against Firestore envelope in case user changed email or cache is stale
       let freshEmail: string;
       try {
-        freshEmail = await resolveUsernameLoginEmail(usernameKey, password);
+        freshEmail = await resolveUsernameLoginEmail(usernameKey, password, true);
       } catch (lookupErr) {
         if ((lookupErr as Error)?.message?.includes('tidak ditemukan')) {
           clearCachedUsernameEmail(usernameKey);
@@ -559,6 +725,47 @@ export async function signInAndResolveSession(
   password: string
 ): Promise<SessionResolution> {
   const user = await signInWithUsernameOrEmail(identifier, password);
+
+  // Instant path 1: local session cache hit -> enter app immediately and verify in background
+  const cachedSession = getCachedSession(user.uid);
+  if (cachedSession) {
+    void resolveFirebaseSession(user).catch(() => {});
+    return {
+      status: 'ready',
+      profile: cachedSession.profile,
+      privateInfo: cachedSession.privateInfo,
+    };
+  }
+
+  // Instant path 2: Firestore IndexedDB cache hit -> enter app immediately and verify in background
+  try {
+    const email = (user.email || '').trim().toLowerCase();
+    const isVerifiedBootstrap = Boolean(user.emailVerified && BOOTSTRAP_ADMIN_EMAILS.has(email));
+    const [cachedUserSnap, cachedPrivSnap] = await Promise.all([
+      getDocFromCache(doc(db, 'users', user.uid)),
+      getDocFromCache(doc(db, 'users', user.uid, 'private', 'info')).catch(() => null),
+    ]);
+    if (cachedUserSnap.exists()) {
+      const profile = mapUserProfileDoc(user.uid, cachedUserSnap.data());
+      if (profile.active && (profile.role !== 'admin' || isVerifiedBootstrap)) {
+        const privateInfo =
+          cachedPrivSnap && cachedPrivSnap.exists()
+            ? mapUserPrivateDoc(user.uid, cachedPrivSnap.data())
+            : {
+                uid: user.uid,
+                email: clampStr(email, 120),
+                phone: '',
+                updatedAt: new Date().toISOString(),
+              };
+        setCachedSession(user.uid, profile, privateInfo);
+        void resolveFirebaseSession(user).catch(() => {});
+        return { status: 'ready', profile, privateInfo };
+      }
+    }
+  } catch {
+    // Firestore cache miss -> proceed with network resolution
+  }
+
   return resolveFirebaseSession(user);
 }
 
@@ -643,12 +850,15 @@ export async function registerWithUsernamePassword(input: {
     }
 
     const [freshSnap, freshPriv] = await Promise.all([getDoc(userDocRef), getDoc(privateDocRef)]);
+    const resolvedProfile = mapUserProfileDoc(uid, freshSnap.data() ?? {});
+    const resolvedPrivate = mapUserPrivateDoc(
+      uid,
+      freshPriv.data() ?? { email: optionalEmail || authEmail, phone }
+    );
+    setCachedSession(uid, resolvedProfile, resolvedPrivate);
     return {
-      profile: mapUserProfileDoc(uid, freshSnap.data() ?? {}),
-      privateInfo: mapUserPrivateDoc(
-        uid,
-        freshPriv.data() ?? { email: optionalEmail || authEmail, phone }
-      ),
+      profile: resolvedProfile,
+      privateInfo: resolvedPrivate,
     };
   })();
 
@@ -663,8 +873,13 @@ export async function registerWithUsernamePassword(input: {
 }
 
 export async function signOutFirebase(): Promise<void> {
+  const uid = auth.currentUser?.uid;
   roleCache.clear();
   inFlightSessions.clear();
+  if (uid) {
+    clearCachedSession(uid);
+    clearCachedSnapshot(uid);
+  }
   await signOut(auth);
 }
 
@@ -692,43 +907,69 @@ async function resolveFirebaseSessionInternal(user: User): Promise<SessionResolu
     await activeRegistrationPromise.catch(() => {});
   }
   const uid = user.uid;
+  if (!auth.currentUser || auth.currentUser.uid !== uid) {
+    throw new Error('Sesi telah berakhir.');
+  }
+
   const email = (user.email || '').trim().toLowerCase();
+  const isVerifiedBootstrap = Boolean(user.emailVerified && BOOTSTRAP_ADMIN_EMAILS.has(email));
   const userDocRef = doc(db, 'users', uid);
   const privateDocRef = doc(db, 'users', uid, 'private', 'info');
   const adminRef = doc(db, 'admins', uid);
+
+  const fetchSessionDocs = () =>
+    Promise.all([
+      getDoc(userDocRef),
+      getDoc(privateDocRef).catch(() => null),
+      isVerifiedBootstrap ? Promise.resolve(null) : getDoc(adminRef).catch(() => null),
+    ]);
 
   let userSnap;
   let privateSnap = null;
   let adminSnap = null;
   try {
-    [userSnap, privateSnap, adminSnap] = await Promise.all([
-      getDoc(userDocRef),
-      getDoc(privateDocRef).catch(() => null),
-      getDoc(adminRef).catch(() => null),
-    ]);
+    [userSnap, privateSnap, adminSnap] = await fetchSessionDocs();
   } catch (err) {
-    handleFirestoreError(err, OperationType.GET, `users/${uid}`);
+    if (!auth.currentUser || auth.currentUser.uid !== uid) {
+      throw new Error('Sesi telah berakhir.');
+    }
+    const errCode = (err as { code?: string })?.code;
+    if (errCode === 'permission-denied') {
+      try {
+        await user.getIdToken(true);
+        if (!auth.currentUser || auth.currentUser.uid !== uid) {
+          throw new Error('Sesi telah berakhir.');
+        }
+        [userSnap, privateSnap, adminSnap] = await fetchSessionDocs();
+      } catch (retryErr) {
+        if (!auth.currentUser || auth.currentUser.uid !== uid) {
+          throw new Error('Sesi telah berakhir.');
+        }
+        handleFirestoreError(retryErr, OperationType.GET, `users/${uid}`);
+      }
+    } else {
+      handleFirestoreError(err, OperationType.GET, `users/${uid}`);
+    }
+  }
+
+  if (!auth.currentUser || auth.currentUser.uid !== uid) {
+    throw new Error('Sesi telah berakhir.');
   }
 
   if (userSnap.exists()) {
     const rawUserData = userSnap.data();
     const profile = mapUserProfileDoc(uid, rawUserData);
     if (!profile.active) {
+      clearCachedSession(uid);
+      clearCachedSnapshot(uid);
       await signOut(auth);
       throw new Error('Akun Anda telah dinonaktifkan oleh Administrator.');
     }
 
-    const isVerifiedBootstrap = Boolean(user.emailVerified && BOOTSTRAP_ADMIN_EMAILS.has(email));
-    if (profile.role === 'admin') {
+    if (profile.role === 'admin' && !isVerifiedBootstrap) {
       try {
         if (!adminSnap || !adminSnap.exists()) {
-          if (isVerifiedBootstrap) {
-            await setDoc(adminRef, {
-              uid,
-              grantedBy: uid,
-              createdAt: serverTimestamp(),
-            });
-          } else if (
+          if (
             user.emailVerified &&
             typeof rawUserData.inviteId === 'string' &&
             rawUserData.inviteId
@@ -748,10 +989,10 @@ async function resolveFirebaseSessionInternal(user: User): Promise<SessionResolu
           }
         }
       } catch (err) {
-        logFirestoreError(err, OperationType.GET, `admins/${uid}`);
-        if (!isVerifiedBootstrap) {
-          profile.role = 'pengguna';
+        if (auth.currentUser?.uid === uid) {
+          logFirestoreError(err, OperationType.GET, `admins/${uid}`);
         }
+        profile.role = 'pengguna';
       }
     }
 
@@ -764,30 +1005,27 @@ async function resolveFirebaseSessionInternal(user: User): Promise<SessionResolu
     if (privateSnap && privateSnap.exists()) {
       privateInfo = mapUserPrivateDoc(uid, privateSnap.data());
     } else {
-      const resolvedPrivateSnap = await getDoc(privateDocRef).catch(() => null);
-      if (resolvedPrivateSnap && resolvedPrivateSnap.exists()) {
-        privateInfo = mapUserPrivateDoc(uid, resolvedPrivateSnap.data());
-      } else {
-        const payload = {
+      const fallbackEmail = clampStr(email, 120);
+      if (auth.currentUser?.uid === uid) {
+        void setDoc(privateDocRef, {
           uid,
-          email: clampStr(email, 120),
+          email: fallbackEmail,
           phone: '',
           updatedAt: serverTimestamp(),
-        };
-        try {
-          await setDoc(privateDocRef, payload);
-        } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `users/${uid}/private/info`);
-        }
-        privateInfo = {
-          uid,
-          email: clampStr(email, 120),
-          phone: '',
-          updatedAt: new Date().toISOString(),
-        };
+        }).catch(() => {});
       }
+      privateInfo = {
+        uid,
+        email: fallbackEmail,
+        phone: '',
+        updatedAt: new Date().toISOString(),
+      };
     }
 
+    if (!auth.currentUser || auth.currentUser.uid !== uid) {
+      throw new Error('Sesi telah berakhir.');
+    }
+    setCachedSession(uid, profile, privateInfo);
     return { status: 'ready', profile, privateInfo };
   }
 
@@ -833,12 +1071,14 @@ async function resolveFirebaseSessionInternal(user: User): Promise<SessionResolu
       handleFirestoreError(err, OperationType.CREATE, `users/${uid}/private/info`);
     }
 
-    const freshSnap = await getDoc(userDocRef);
-    const freshPriv = await getDoc(privateDocRef);
+    const [freshSnap, freshPriv] = await Promise.all([getDoc(userDocRef), getDoc(privateDocRef)]);
+    const resolvedProfile = mapUserProfileDoc(uid, freshSnap.data() ?? {});
+    const resolvedPrivate = mapUserPrivateDoc(uid, freshPriv.data() ?? { email });
+    setCachedSession(uid, resolvedProfile, resolvedPrivate);
     return {
       status: 'ready',
-      profile: mapUserProfileDoc(uid, freshSnap.data() ?? {}),
-      privateInfo: mapUserPrivateDoc(uid, freshPriv.data() ?? { email }),
+      profile: resolvedProfile,
+      privateInfo: resolvedPrivate,
     };
   }
 
@@ -918,16 +1158,19 @@ async function resolveFirebaseSessionInternal(user: User): Promise<SessionResolu
         throw new Error('Akun Anda berstatus nonaktif. Hubungi Administrator Lab.');
       }
 
-      const freshSnap = await getDoc(userDocRef);
-      const freshPriv = await getDoc(privateDocRef);
+      const [freshSnap, freshPriv] = await Promise.all([getDoc(userDocRef), getDoc(privateDocRef)]);
+      const resolvedProfile = mapUserProfileDoc(uid, freshSnap.data() ?? {});
+      const resolvedPrivate = mapUserPrivateDoc(uid, freshPriv.data() ?? { email });
+      setCachedSession(uid, resolvedProfile, resolvedPrivate);
       return {
         status: 'ready',
-        profile: mapUserProfileDoc(uid, freshSnap.data() ?? {}),
-        privateInfo: mapUserPrivateDoc(uid, freshPriv.data() ?? { email }),
+        profile: resolvedProfile,
+        privateInfo: resolvedPrivate,
       };
     }
   }
 
+  clearCachedSession(uid);
   return {
     status: 'needs_onboarding',
     email,
@@ -990,11 +1233,13 @@ export async function completeSelfRegistration(input: {
     handleFirestoreError(err, OperationType.CREATE, `users/${uid}/private/info`);
   }
 
-  const freshSnap = await getDoc(userDocRef);
-  const freshPriv = await getDoc(privateDocRef);
+  const [freshSnap, freshPriv] = await Promise.all([getDoc(userDocRef), getDoc(privateDocRef)]);
+  const resolvedProfile = mapUserProfileDoc(uid, freshSnap.data() ?? {});
+  const resolvedPrivate = mapUserPrivateDoc(uid, freshPriv.data() ?? { email, phone });
+  setCachedSession(uid, resolvedProfile, resolvedPrivate);
   return {
-    profile: mapUserProfileDoc(uid, freshSnap.data() ?? {}),
-    privateInfo: mapUserPrivateDoc(uid, freshPriv.data() ?? { email, phone }),
+    profile: resolvedProfile,
+    privateInfo: resolvedPrivate,
   };
 }
 
@@ -1051,7 +1296,9 @@ export function subscribeFirestoreBranding(
     (snap) => {
       hasLoaded = true;
       if (!snap.exists()) {
-        onData({ ...DEFAULT_BRANDING });
+        const next = { ...DEFAULT_BRANDING };
+        setCachedBranding(next);
+        onData(next);
         return;
       }
       const d = snap.data();
@@ -1061,17 +1308,19 @@ export function subscribeFirestoreBranding(
       } catch {
         logoDataUrl = '';
       }
-      onData({
+      const next: BrandingSettings = {
         appName: resolveBrandingAppName(d.appName),
         appSubtitle: clampStr(d.appSubtitle, 120) || DEFAULT_BRANDING.appSubtitle,
         schoolName: clampStr(d.schoolName, 100) || DEFAULT_BRANDING.schoolName,
         logoDataUrl,
-      });
+      };
+      setCachedBranding(next);
+      onData(next);
     },
     (err) => {
       logFirestoreError(err, OperationType.GET, 'settings/branding');
       if (!hasLoaded) {
-        onData({ ...DEFAULT_BRANDING });
+        onData(getCachedBranding() ?? { ...DEFAULT_BRANDING });
       }
     }
   );
@@ -1094,13 +1343,20 @@ export async function saveFirestoreBranding(next: BrandingSettings): Promise<Bra
       logoDataUrl,
       updatedAt: serverTimestamp(),
     });
-    return { appName, appSubtitle, schoolName, logoDataUrl };
+    const saved = { appName, appSubtitle, schoolName, logoDataUrl };
+    setCachedBranding(saved);
+    return saved;
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
   }
 }
 
-export async function fetchFirestoreSnapshot(uid: string, isAdmin: boolean): Promise<AppDataSnapshot> {
+export async function fetchFirestoreSnapshot(
+  uid: string,
+  roleOrIsAdmin: boolean | SystemRole
+): Promise<AppDataSnapshot> {
+  const isAdmin = roleOrIsAdmin === true || roleOrIsAdmin === 'admin';
+  const isGuruOrSiswa = roleOrIsAdmin === 'guru' || roleOrIsAdmin === 'siswa';
   try {
     const [assetsSnap, loansSnap, assetLocksSnap, schedulesSnap, maintSnap, attSnap, usersSnap, invitesSnap] =
       await Promise.all([
@@ -1112,21 +1368,27 @@ export async function fetchFirestoreSnapshot(uid: string, isAdmin: boolean): Pro
         ),
         getDocs(query(collection(db, 'asset_locks'), where('labScope', '==', 'smkn1sambeng'))),
         getDocs(query(collection(db, 'schedules'), where('labScope', '==', 'smkn1sambeng'))),
-        getDocs(
-          isAdmin
-            ? collection(db, 'maintenances')
-            : query(collection(db, 'maintenances'), where('createdBy', '==', uid))
-        ),
-        getDocs(
-          isAdmin
-            ? collection(db, 'attendances')
-            : query(collection(db, 'attendances'), where('userId', '==', uid))
-        ),
-        getDocs(
-          isAdmin
-            ? collection(db, 'users')
-            : query(collection(db, 'users'), where('uid', '==', uid))
-        ),
+        isGuruOrSiswa
+          ? Promise.resolve(null)
+          : getDocs(
+              isAdmin
+                ? collection(db, 'maintenances')
+                : query(collection(db, 'maintenances'), where('createdBy', '==', uid))
+            ),
+        isGuruOrSiswa
+          ? Promise.resolve(null)
+          : getDocs(
+              isAdmin
+                ? collection(db, 'attendances')
+                : query(collection(db, 'attendances'), where('userId', '==', uid))
+            ),
+        isGuruOrSiswa
+          ? Promise.resolve(null)
+          : getDocs(
+              isAdmin
+                ? collection(db, 'users')
+                : query(collection(db, 'users'), where('uid', '==', uid))
+            ),
         isAdmin
           ? getDocs(query(collection(db, 'user_invites'), where('claimed', '==', false)))
           : Promise.resolve(null),
@@ -1142,22 +1404,39 @@ export async function fetchFirestoreSnapshot(uid: string, isAdmin: boolean): Pro
     const schedules = schedulesSnap.docs
       .map((d) => mapScheduleDoc(d.id, d.data()))
       .sort((a, b) => `${b.date}${b.startTime}`.localeCompare(`${a.date}${a.startTime}`));
-    const maintenances = maintSnap.docs
-      .map((d) => mapMaintenanceDoc(d.id, d.data()))
-      .sort((a, b) => b.maintenanceDate.localeCompare(a.maintenanceDate));
-    const attendances = attSnap.docs
-      .map((d) => mapAttendanceDoc(d.id, d.data()))
-      .sort((a, b) => `${b.date}${b.checkInTime}`.localeCompare(`${a.date}${a.checkInTime}`));
-    const users = usersSnap.docs
-      .map((d) => mapUserProfileDoc(d.id, d.data()))
-      .sort((a, b) => a.displayName.localeCompare(b.displayName));
+    const maintenances = maintSnap
+      ? maintSnap.docs
+          .map((d) => mapMaintenanceDoc(d.id, d.data()))
+          .sort((a, b) => b.maintenanceDate.localeCompare(a.maintenanceDate))
+      : [];
+    const attendances = attSnap
+      ? attSnap.docs
+          .map((d) => mapAttendanceDoc(d.id, d.data()))
+          .sort((a, b) => `${b.date}${b.checkInTime}`.localeCompare(`${a.date}${a.checkInTime}`))
+      : [];
+    const users = usersSnap
+      ? usersSnap.docs
+          .map((d) => mapUserProfileDoc(d.id, d.data()))
+          .sort((a, b) => a.displayName.localeCompare(b.displayName))
+      : [];
     const invites = invitesSnap
       ? invitesSnap.docs
           .map((d) => mapUserInviteDoc(d.id, d.data()))
           .sort((a, b) => a.displayName.localeCompare(b.displayName))
       : [];
 
-    return { assets, loans, assetLocks, schedules, maintenances, attendances, users, invites };
+    const snapshot = {
+      assets,
+      loans,
+      assetLocks,
+      schedules,
+      maintenances,
+      attendances,
+      users,
+      invites,
+    };
+    setCachedSnapshot(uid, snapshot);
+    return snapshot;
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, 'snapshot');
   }
@@ -1226,16 +1505,34 @@ async function reconcileAdminAssetLocks(loans: Loan[], currentLocks: AssetLock[]
 
 export function subscribeFirestoreSnapshot(
   uid: string,
-  isAdmin: boolean,
+  roleOrIsAdmin: boolean | SystemRole,
   onUpdate: (updater: (prev: AppDataSnapshot) => AppDataSnapshot) => void,
   onError: (err: unknown) => void
 ): Unsubscribe {
+  const isAdmin = roleOrIsAdmin === true || roleOrIsAdmin === 'admin';
+  const isGuruOrSiswa = roleOrIsAdmin === 'guru' || roleOrIsAdmin === 'siswa';
   const unsubs: Unsubscribe[] = [];
   let latestLoans: Loan[] = [];
   let latestLocks: AssetLock[] = [];
   let hasLoans = false;
   let hasLocks = false;
   let reconciling = false;
+  let disposed = false;
+  let pendingPatch: Partial<AppDataSnapshot> = {};
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const scheduleUpdate = (patch: Partial<AppDataSnapshot>) => {
+    if (disposed) return;
+    pendingPatch = { ...pendingPatch, ...patch };
+    if (flushTimer !== null) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      if (disposed) return;
+      const toApply = pendingPatch;
+      pendingPatch = {};
+      onUpdate((prev) => ({ ...prev, ...toApply }));
+    }, 12);
+  };
 
   const maybeReconcileLocks = () => {
     if (!isAdmin || !hasLoans || !hasLocks || reconciling) return;
@@ -1256,7 +1553,7 @@ export function subscribeFirestoreSnapshot(
         const assets = snap.docs
           .map((d) => mapAssetDoc(d.id, d.data()))
           .sort((a, b) => a.code.localeCompare(b.code));
-        onUpdate((prev) => ({ ...prev, assets }));
+        scheduleUpdate({ assets });
       },
       (err) => {
         if (!auth.currentUser) return;
@@ -1277,7 +1574,7 @@ export function subscribeFirestoreSnapshot(
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
         latestLoans = loans;
         hasLoans = true;
-        onUpdate((prev) => ({ ...prev, loans }));
+        scheduleUpdate({ loans });
         maybeReconcileLocks();
       },
       (err) => {
@@ -1295,7 +1592,7 @@ export function subscribeFirestoreSnapshot(
         const assetLocks = snap.docs.map((d) => mapAssetLockDoc(d.id, d.data()));
         latestLocks = assetLocks;
         hasLocks = true;
-        onUpdate((prev) => ({ ...prev, assetLocks }));
+        scheduleUpdate({ assetLocks });
         maybeReconcileLocks();
       },
       (err) => {
@@ -1312,7 +1609,7 @@ export function subscribeFirestoreSnapshot(
         const schedules = snap.docs
           .map((d) => mapScheduleDoc(d.id, d.data()))
           .sort((a, b) => `${b.date}${b.startTime}`.localeCompare(`${a.date}${a.startTime}`));
-        onUpdate((prev) => ({ ...prev, schedules }));
+        scheduleUpdate({ schedules });
       },
       (err) => {
         if (!auth.currentUser) return;
@@ -1322,62 +1619,64 @@ export function subscribeFirestoreSnapshot(
     )
   );
 
-  unsubs.push(
-    onSnapshot(
-      isAdmin
-        ? collection(db, 'maintenances')
-        : query(collection(db, 'maintenances'), where('createdBy', '==', uid)),
-      (snap) => {
-        const maintenances = snap.docs
-          .map((d) => mapMaintenanceDoc(d.id, d.data()))
-          .sort((a, b) => b.maintenanceDate.localeCompare(a.maintenanceDate));
-        onUpdate((prev) => ({ ...prev, maintenances }));
-      },
-      (err) => {
-        if (!auth.currentUser) return;
-        logFirestoreError(err, OperationType.LIST, 'maintenances');
-        onError(err);
-      }
-    )
-  );
+  if (!isGuruOrSiswa) {
+    unsubs.push(
+      onSnapshot(
+        isAdmin
+          ? collection(db, 'maintenances')
+          : query(collection(db, 'maintenances'), where('createdBy', '==', uid)),
+        (snap) => {
+          const maintenances = snap.docs
+            .map((d) => mapMaintenanceDoc(d.id, d.data()))
+            .sort((a, b) => b.maintenanceDate.localeCompare(a.maintenanceDate));
+          scheduleUpdate({ maintenances });
+        },
+        (err) => {
+          if (!auth.currentUser) return;
+          logFirestoreError(err, OperationType.LIST, 'maintenances');
+          onError(err);
+        }
+      )
+    );
 
-  unsubs.push(
-    onSnapshot(
-      isAdmin
-        ? collection(db, 'attendances')
-        : query(collection(db, 'attendances'), where('userId', '==', uid)),
-      (snap) => {
-        const attendances = snap.docs
-          .map((d) => mapAttendanceDoc(d.id, d.data()))
-          .sort((a, b) => `${b.date}${b.checkInTime}`.localeCompare(`${a.date}${a.checkInTime}`));
-        onUpdate((prev) => ({ ...prev, attendances }));
-      },
-      (err) => {
-        if (!auth.currentUser) return;
-        logFirestoreError(err, OperationType.LIST, 'attendances');
-        onError(err);
-      }
-    )
-  );
+    unsubs.push(
+      onSnapshot(
+        isAdmin
+          ? collection(db, 'attendances')
+          : query(collection(db, 'attendances'), where('userId', '==', uid)),
+        (snap) => {
+          const attendances = snap.docs
+            .map((d) => mapAttendanceDoc(d.id, d.data()))
+            .sort((a, b) => `${b.date}${b.checkInTime}`.localeCompare(`${a.date}${a.checkInTime}`));
+          scheduleUpdate({ attendances });
+        },
+        (err) => {
+          if (!auth.currentUser) return;
+          logFirestoreError(err, OperationType.LIST, 'attendances');
+          onError(err);
+        }
+      )
+    );
 
-  unsubs.push(
-    onSnapshot(
-      isAdmin
-        ? collection(db, 'users')
-        : query(collection(db, 'users'), where('uid', '==', uid)),
-      (snap) => {
-        const users = snap.docs
-          .map((d) => mapUserProfileDoc(d.id, d.data()))
-          .sort((a, b) => a.displayName.localeCompare(b.displayName));
-        onUpdate((prev) => ({ ...prev, users }));
-      },
-      (err) => {
-        if (!auth.currentUser) return;
-        logFirestoreError(err, OperationType.LIST, 'users');
-        onError(err);
-      }
-    )
-  );
+    unsubs.push(
+      onSnapshot(
+        isAdmin
+          ? collection(db, 'users')
+          : query(collection(db, 'users'), where('uid', '==', uid)),
+        (snap) => {
+          const users = snap.docs
+            .map((d) => mapUserProfileDoc(d.id, d.data()))
+            .sort((a, b) => a.displayName.localeCompare(b.displayName));
+          scheduleUpdate({ users });
+        },
+        (err) => {
+          if (!auth.currentUser) return;
+          logFirestoreError(err, OperationType.LIST, 'users');
+          onError(err);
+        }
+      )
+    );
+  }
 
   if (isAdmin) {
     unsubs.push(
@@ -1387,7 +1686,7 @@ export function subscribeFirestoreSnapshot(
           const invites = snap.docs
             .map((d) => mapUserInviteDoc(d.id, d.data()))
             .sort((a, b) => a.displayName.localeCompare(b.displayName));
-          onUpdate((prev) => ({ ...prev, invites }));
+          scheduleUpdate({ invites });
         },
         (err) => {
           if (!auth.currentUser) return;
@@ -1399,6 +1698,11 @@ export function subscribeFirestoreSnapshot(
   }
 
   return () => {
+    disposed = true;
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
     for (const unsub of unsubs) {
       unsub();
     }
@@ -1513,10 +1817,13 @@ export async function updateOwnProfile(payload: Record<string, unknown>): Promis
     getDoc(privateDocRef),
   ]);
 
+  const updatedProfile = mapUserProfileDoc(uid, updatedUserSnap.data() ?? {});
+  const updatedPrivate = mapUserPrivateDoc(uid, updatedPrivSnap.data() ?? {});
+  setCachedSession(uid, updatedProfile, updatedPrivate);
   return {
     passwordUpdated,
-    profile: mapUserProfileDoc(uid, updatedUserSnap.data() ?? {}),
-    privateInfo: mapUserPrivateDoc(uid, updatedPrivSnap.data() ?? {}),
+    profile: updatedProfile,
+    privateInfo: updatedPrivate,
   };
 }
 
@@ -2461,6 +2768,203 @@ export async function handleFirebaseApiRequest<T>(
   }
 
   // --- USERS & INVITES ---
+  if (path === '/api/users/import' && m === 'POST') {
+    if (!isAdmin) throw new Error('Hanya Administrator Lab yang dapat mengimpor pengguna.');
+    const rawItems = Array.isArray(body.items) ? body.items : [];
+    if (rawItems.length === 0) {
+      throw new Error('Tidak ada data user yang akan diimpor.');
+    }
+    if (rawItems.length > 100) {
+      throw new Error('Maksimal 100 user per sekali impor.');
+    }
+
+    const defaultRoleRaw = String(body.defaultRole || 'siswa') as SystemRole;
+    const defaultRole: SystemRole = ALLOWED_ROLES.has(defaultRoleRaw) ? defaultRoleRaw : 'siswa';
+    const defaultUnit = clampStr(body.defaultUnit, 60);
+    const defaultActive = body.active !== false;
+
+    const errors: string[] = [];
+    const seenUsernames = new Set<string>();
+    const candidates: Array<{
+      rowNum: number;
+      displayName: string;
+      nisn: string;
+      nis: string;
+      birthPlace: string;
+      birthDate: string;
+      username: string;
+      password: string;
+      role: SystemRole;
+      unit: string;
+      idNumber: string;
+    }> = [];
+
+    rawItems.forEach((raw, idx) => {
+      const rowNum = idx + 1;
+      const item = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+      const displayName = clampStr(item.displayName, 80);
+      const nisn = clampStr(item.nisn, 30);
+      const nis = clampStr(item.nis, 30);
+      const birthPlace = clampStr(item.birthPlace, 60);
+      const birthDate = clampStr(item.birthDate, 20);
+      const username = sanitizeUsername(item.username);
+      const password = typeof item.password === 'string' ? item.password.trim() : '';
+      const rawRole = String(item.role || '').trim().toLowerCase() as SystemRole;
+      const itemRole: SystemRole = ALLOWED_ROLES.has(rawRole) ? rawRole : defaultRole;
+      const unit = clampStr(item.unit, 60) || defaultUnit;
+      const idNumber = clampStr(item.idNumber, 40) || nis || nisn;
+
+      if (!displayName) {
+        errors.push(`Baris ${rowNum}: Nama lengkap wajib diisi.`);
+        return;
+      }
+      if (!username) {
+        errors.push(`Baris ${rowNum} (${displayName}): Username tidak valid atau kosong.`);
+        return;
+      }
+      if (password.length < 6) {
+        errors.push(`Baris ${rowNum} (${displayName}): Password minimal 6 karakter.`);
+        return;
+      }
+      if (seenUsernames.has(username)) {
+        errors.push(`Baris ${rowNum} (${displayName}): Username "${username}" duplikat di daftar impor.`);
+        return;
+      }
+      seenUsernames.add(username);
+      candidates.push({
+        rowNum,
+        displayName,
+        nisn,
+        nis,
+        birthPlace,
+        birthDate,
+        username,
+        password,
+        role: itemRole,
+        unit,
+        idNumber,
+      });
+    });
+
+    if (candidates.length === 0) {
+      throw new Error(errors[0] || 'Semua baris impor tidak valid.');
+    }
+
+    // Check existing username_auth docs in parallel chunks so duplicate usernames are skipped before Auth creation
+    const existingUsernameFlags = await Promise.all(
+      candidates.map(async (c) => {
+        try {
+          const snap = await getDoc(doc(db, 'username_auth', c.username));
+          return snap.exists();
+        } catch {
+          return false;
+        }
+      })
+    );
+
+    const readyCandidates = candidates.filter((c, i) => {
+      if (existingUsernameFlags[i]) {
+        errors.push(`Baris ${c.rowNum} (${c.displayName}): Username "@${c.username}" sudah terdaftar.`);
+        return false;
+      }
+      return true;
+    });
+
+    if (readyCandidates.length === 0) {
+      return {
+        ok: false,
+        importedCount: 0,
+        skippedCount: rawItems.length,
+        errors,
+      } as T;
+    }
+
+    let importedCount = 0;
+    const secondaryAuth = getSecondaryAuth();
+    try {
+      for (const c of readyCandidates) {
+        const authEmail = `${c.username}@sipalak.smkn1sambeng.local`;
+        try {
+          const cred = await createUserWithEmailAndPassword(secondaryAuth, authEmail, c.password);
+          const newUid = cred.user.uid;
+          const encrypted = await encryptEmailEnvelope(c.username, c.password, authEmail);
+          const batch = writeBatch(db);
+
+          batch.set(doc(db, 'users', newUid), {
+            uid: newUid,
+            displayName: c.displayName,
+            username: c.username,
+            role: c.role,
+            unit: c.unit,
+            idNumber: c.idNumber,
+            nisn: c.nisn,
+            nis: c.nis,
+            birthPlace: c.birthPlace,
+            birthDate: c.birthDate,
+            bio: '',
+            active: defaultActive,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+
+          batch.set(doc(db, 'users', newUid, 'private', 'info'), {
+            uid: newUid,
+            email: authEmail,
+            phone: '',
+            updatedAt: serverTimestamp(),
+          });
+
+          batch.set(doc(db, 'username_auth', c.username), {
+            uid: newUid,
+            salt: encrypted.salt,
+            iv: encrypted.iv,
+            encryptedEmail: encrypted.encryptedEmail,
+            updatedAt: serverTimestamp(),
+          });
+
+          if (c.role === 'admin') {
+            batch.set(doc(db, 'admins', newUid), {
+              uid: newUid,
+              grantedBy: uid,
+              createdAt: serverTimestamp(),
+            });
+          }
+
+          await batch.commit();
+          setCachedUsernameEmail(c.username, authEmail);
+          importedCount++;
+        } catch (err) {
+          const code = (err as { code?: string })?.code;
+          if (code === 'auth/operation-not-allowed') {
+            throw new Error(
+              'Metode Email/Password belum diaktifkan di Firebase Console (Authentication → Sign-in method → Email/Password).'
+            );
+          }
+          if (code === 'auth/email-already-in-use') {
+            errors.push(
+              `Baris ${c.rowNum} (${c.displayName}): Username "@${c.username}" sudah terdaftar di autentikasi.`
+            );
+          } else if (code === 'auth/weak-password') {
+            errors.push(`Baris ${c.rowNum} (${c.displayName}): Password terlalu lemah (minimal 6 karakter).`);
+          } else {
+            errors.push(
+              `Baris ${c.rowNum} (${c.displayName}): ${err instanceof Error ? err.message : 'Gagal menyimpan akun.'}`
+            );
+          }
+        }
+      }
+    } finally {
+      await signOut(secondaryAuth).catch(() => {});
+    }
+
+    return {
+      ok: importedCount > 0,
+      importedCount,
+      skippedCount: rawItems.length - importedCount,
+      errors,
+    } as T;
+  }
+
   if (path === '/api/users' && m === 'POST') {
     if (!isAdmin) throw new Error('Hanya Administrator Lab yang dapat menambah pengguna.');
     const email = clampStr(body.email, 120).toLowerCase();
@@ -2469,7 +2973,11 @@ export async function handleFirebaseApiRequest<T>(
     const password = typeof body.password === 'string' ? body.password : '';
     const targetRole = String(body.role || 'guru') as SystemRole;
     const unit = clampStr(body.unit, 60);
-    const idNumber = clampStr(body.idNumber, 40);
+    const nisn = clampStr(body.nisn, 30);
+    const nis = clampStr(body.nis, 30);
+    const birthPlace = clampStr(body.birthPlace, 60);
+    const birthDate = clampStr(body.birthDate, 20);
+    const idNumber = clampStr(body.idNumber, 40) || nis || nisn;
     const phone = clampStr(body.phone, 30);
     const bio = clampStr(body.bio, 240);
     const active = body.active !== false;
@@ -2525,6 +3033,10 @@ export async function handleFirebaseApiRequest<T>(
           role: targetRole,
           unit,
           idNumber,
+          nisn,
+          nis,
+          birthPlace,
+          birthDate,
           bio,
           active,
           createdAt: serverTimestamp(),
@@ -2616,8 +3128,20 @@ export async function handleFirebaseApiRequest<T>(
         : String(existing.username ?? '');
     const targetRole = String(body.role || existing.role) as SystemRole;
     const unit = body.unit !== undefined ? clampStr(body.unit, 60) : String(existing.unit ?? '');
+    const nisn = body.nisn !== undefined ? clampStr(body.nisn, 30) : String(existing.nisn ?? '');
+    const nis = body.nis !== undefined ? clampStr(body.nis, 30) : String(existing.nis ?? '');
+    const birthPlace =
+      body.birthPlace !== undefined
+        ? clampStr(body.birthPlace, 60)
+        : String(existing.birthPlace ?? '');
+    const birthDate =
+      body.birthDate !== undefined
+        ? clampStr(body.birthDate, 20)
+        : String(existing.birthDate ?? '');
     const idNumber =
-      body.idNumber !== undefined ? clampStr(body.idNumber, 40) : String(existing.idNumber ?? '');
+      body.idNumber !== undefined
+        ? clampStr(body.idNumber, 40) || nis || nisn
+        : String(existing.idNumber ?? '') || nis || nisn;
     const bio = body.bio !== undefined ? clampStr(body.bio, 240) : String(existing.bio ?? '');
     const active = body.active !== undefined ? Boolean(body.active) : existing.active !== false;
     const newPassword = typeof body.password === 'string' ? body.password : '';
@@ -2639,6 +3163,10 @@ export async function handleFirebaseApiRequest<T>(
         role: targetRole,
         unit,
         idNumber,
+        nisn,
+        nis,
+        birthPlace,
+        birthDate,
         bio,
         active,
         updatedAt: serverTimestamp(),

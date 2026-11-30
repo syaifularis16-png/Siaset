@@ -306,7 +306,11 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
           <p className="text-sm text-slate-500 mt-0.5">
             {profile.unit || branding?.schoolName || 'Laboratorium Komputer'} · Peran:{' '}
             <span className="font-medium capitalize text-slate-700">{profile.role}</span> ·{' '}
-            <span>{metrics.todayVisitors.length} kunjungan hari ini</span>
+            <span>
+              {isGuruOrSiswa
+                ? `${metrics.todaySchedules.length} agenda ruang hari ini`
+                : `${metrics.todayVisitors.length} kunjungan hari ini`}
+            </span>
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">

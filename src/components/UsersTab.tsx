@@ -1,5 +1,17 @@
-import React, { useState } from 'react';
-import { Eye, EyeOff, Pencil, Trash2, UserPlus, X } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Download,
+  Eye,
+  EyeOff,
+  FileSpreadsheet,
+  Pencil,
+  Trash2,
+  Upload,
+  UserPlus,
+  X,
+} from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { SYSTEM_ROLES, type SystemRole, type UserInvite, type UserProfile } from '../types';
 
@@ -9,6 +21,172 @@ interface UsersTabProps {
   currentUserId: string;
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
+}
+
+interface ParsedImportUser {
+  rowNum: number;
+  displayName: string;
+  nisn: string;
+  nis: string;
+  birthPlace: string;
+  birthDate: string;
+  username: string;
+  password: string;
+  unit?: string;
+  role?: string;
+  error: string | null;
+}
+
+const DEFAULT_CSV_TEMPLATE = [
+  'nama,nisn,nis,tempat_lahir,tanggal_lahir,username,password',
+  'Ahmad Fauzi,0081234567,2024001,Lamongan,2008-05-14,ahmad.fauzi,siswa123',
+  'Siti Aisyah,0087654321,2024002,Lamongan,2008-09-21,siti.aisyah,siswa123',
+].join('\n');
+
+function sanitizeUsernameClient(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '.')
+    .replace(/[^a-z0-9._-]/g, '')
+    .slice(0, 40);
+}
+
+function splitDelimitedLine(line: string, delimiter: string): string[] {
+  const cols: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === delimiter && !inQuotes) {
+      cols.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  cols.push(current.trim());
+  return cols;
+}
+
+function detectDelimiter(lines: string[]): string {
+  const sample = lines.slice(0, 3).join('\n');
+  const tabCount = (sample.match(/\t/g) || []).length;
+  const semiCount = (sample.match(/;/g) || []).length;
+  const commaCount = (sample.match(/,/g) || []).length;
+  if (tabCount >= semiCount && tabCount >= commaCount && tabCount > 0) return '\t';
+  if (semiCount > commaCount) return ';';
+  return ',';
+}
+
+function parseImportUsers(text: string, existingUsernames: Set<string>): ParsedImportUser[] {
+  const lines = text
+    .replace(/^\uFEFF/, '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return [];
+
+  const delimiter = detectDelimiter(lines);
+  const firstCols = splitDelimitedLine(lines[0], delimiter).map((c) =>
+    c.toLowerCase().replace(/[^a-z0-9]/g, '')
+  );
+
+  const looksLikeHeader =
+    firstCols.some((c) =>
+      ['nama', 'namalengkap', 'name', 'displayname', 'nisn', 'username', 'password'].includes(c)
+    ) && firstCols.length >= 2;
+
+  const colIndex = {
+    displayName: 0,
+    nisn: 1,
+    nis: 2,
+    birthPlace: 3,
+    birthDate: 4,
+    username: 5,
+    password: 6,
+    unit: -1,
+    role: -1,
+  };
+
+  if (looksLikeHeader) {
+    const findIdx = (candidates: string[]) =>
+      firstCols.findIndex((c) => candidates.some((cand) => c === cand || c.includes(cand)));
+    const idxName = findIdx(['namalengkap', 'displayname', 'nama', 'name']);
+    const idxNisn = findIdx(['nisn']);
+    const idxNis = firstCols.findIndex((c) => c === 'nis' || c === 'nip');
+    const idxBirthPlace = findIdx(['tempatlahir', 'tmplahir', 'birthplace', 'tempat']);
+    const idxBirthDate = findIdx(['tanggallahir', 'tgllahir', 'birthdate', 'tanggal', 'tgl']);
+    const idxUsername = findIdx(['username', 'namapengguna', 'user']);
+    const idxPassword = findIdx(['password', 'katasandi', 'sandi', 'pass']);
+    const idxUnit = findIdx(['kelas', 'unit']);
+    const idxRole = findIdx(['peran', 'role']);
+
+    if (idxName !== -1) colIndex.displayName = idxName;
+    if (idxNisn !== -1) colIndex.nisn = idxNisn;
+    if (idxNis !== -1) colIndex.nis = idxNis;
+    if (idxBirthPlace !== -1) colIndex.birthPlace = idxBirthPlace;
+    if (idxBirthDate !== -1) colIndex.birthDate = idxBirthDate;
+    if (idxUsername !== -1) colIndex.username = idxUsername;
+    if (idxPassword !== -1) colIndex.password = idxPassword;
+    colIndex.unit = idxUnit;
+    colIndex.role = idxRole;
+  }
+
+  const dataLines = looksLikeHeader ? lines.slice(1) : lines;
+  const seenBatchUsernames = new Set<string>();
+
+  return dataLines.map((line, i) => {
+    const cols = splitDelimitedLine(line, delimiter);
+    const getCol = (idx: number) => (idx >= 0 && idx < cols.length ? cols[idx].trim() : '');
+
+    const displayName = getCol(colIndex.displayName).slice(0, 80);
+    const nisn = getCol(colIndex.nisn).slice(0, 30);
+    const nis = getCol(colIndex.nis).slice(0, 30);
+    const birthPlace = getCol(colIndex.birthPlace).slice(0, 60);
+    const birthDate = getCol(colIndex.birthDate).slice(0, 20);
+    const username = sanitizeUsernameClient(getCol(colIndex.username));
+    const password = getCol(colIndex.password);
+    const unit = colIndex.unit >= 0 ? getCol(colIndex.unit).slice(0, 60) : '';
+    const role = colIndex.role >= 0 ? getCol(colIndex.role).toLowerCase() : '';
+
+    let error: string | null = null;
+    if (!displayName) {
+      error = 'Nama wajib diisi';
+    } else if (!username) {
+      error = 'Username tidak valid/kosong';
+    } else if (password.length < 6) {
+      error = 'Password min. 6 karakter';
+    } else if (seenBatchUsernames.has(username)) {
+      error = 'Username duplikat di file';
+    } else if (existingUsernames.has(username)) {
+      error = 'Username sudah terdaftar';
+    }
+    if (username) {
+      seenBatchUsernames.add(username);
+    }
+
+    return {
+      rowNum: i + 1,
+      displayName,
+      nisn,
+      nis,
+      birthPlace,
+      birthDate,
+      username,
+      password,
+      unit,
+      role,
+      error,
+    };
+  });
 }
 
 export const UsersTab: React.FC<UsersTabProps> = ({
@@ -28,11 +206,46 @@ export const UsersTab: React.FC<UsersTabProps> = ({
   const [role, setRole] = useState<SystemRole>('guru');
   const [unit, setUnit] = useState('');
   const [idNumber, setIdNumber] = useState('');
+  const [nisn, setNisn] = useState('');
+  const [nis, setNis] = useState('');
+  const [birthPlace, setBirthPlace] = useState('');
+  const [birthDate, setBirthDate] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
   const [bio, setBio] = useState('');
   const [active, setActive] = useState(true);
   const [saving, setSaving] = useState(false);
+
+  // Bulk Import State
+  const [importOpen, setImportOpen] = useState(false);
+  const [importText, setImportText] = useState(DEFAULT_CSV_TEMPLATE);
+  const [importRole, setImportRole] = useState<SystemRole>('siswa');
+  const [importUnit, setImportUnit] = useState('');
+  const [importActive, setImportActive] = useState(true);
+  const [importing, setImporting] = useState(false);
+  const [importResult, setImportResult] = useState<{
+    importedCount: number;
+    skippedCount: number;
+    errors: string[];
+  } | null>(null);
+
+  const existingUsernames = useMemo(() => {
+    const set = new Set<string>();
+    for (const u of users) {
+      if (u.username) set.add(u.username.trim().toLowerCase());
+    }
+    return set;
+  }, [users]);
+
+  const parsedImportRows = useMemo(
+    () => parseImportUsers(importText, existingUsernames),
+    [importText, existingUsernames]
+  );
+
+  const validImportRows = useMemo(
+    () => parsedImportRows.filter((row) => !row.error),
+    [parsedImportRows]
+  );
 
   const openCreate = () => {
     setEditingKind(null);
@@ -44,11 +257,21 @@ export const UsersTab: React.FC<UsersTabProps> = ({
     setRole('guru');
     setUnit('');
     setIdNumber('');
+    setNisn('');
+    setNis('');
+    setBirthPlace('');
+    setBirthDate('');
     setEmail('');
     setPhone('');
     setBio('');
     setActive(true);
     setModalOpen(true);
+  };
+
+  const openImportFromAddMenu = () => {
+    setModalOpen(false);
+    setImportResult(null);
+    setImportOpen(true);
   };
 
   const openEditUser = (u: UserProfile) => {
@@ -61,6 +284,10 @@ export const UsersTab: React.FC<UsersTabProps> = ({
     setRole(u.role);
     setUnit(u.unit);
     setIdNumber(u.idNumber);
+    setNisn(u.nisn ?? '');
+    setNis(u.nis ?? '');
+    setBirthPlace(u.birthPlace ?? '');
+    setBirthDate(u.birthDate ?? '');
     setEmail('');
     setPhone('');
     setBio(u.bio);
@@ -78,6 +305,10 @@ export const UsersTab: React.FC<UsersTabProps> = ({
     setRole(inv.role);
     setUnit(inv.unit);
     setIdNumber(inv.idNumber);
+    setNisn('');
+    setNis('');
+    setBirthPlace('');
+    setBirthDate('');
     setEmail(inv.email);
     setPhone(inv.phone);
     setBio(inv.bio);
@@ -97,7 +328,11 @@ export const UsersTab: React.FC<UsersTabProps> = ({
             username,
             role,
             unit,
-            idNumber,
+            idNumber: idNumber || nis || nisn,
+            nisn,
+            nis,
+            birthPlace,
+            birthDate,
             bio,
             active,
             ...(editingId === currentUserId && password ? { password } : {}),
@@ -128,7 +363,11 @@ export const UsersTab: React.FC<UsersTabProps> = ({
             password,
             role,
             unit,
-            idNumber,
+            idNumber: idNumber || nis || nisn,
+            nisn,
+            nis,
+            birthPlace,
+            birthDate,
             email,
             phone,
             bio,
@@ -147,6 +386,98 @@ export const UsersTab: React.FC<UsersTabProps> = ({
       onNotify(err instanceof Error ? err.message : 'Gagal menyimpan pengguna.', 'error');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleImportFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setImportText(reader.result);
+        setImportResult(null);
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  const handleDownloadTemplate = () => {
+    const blob = new Blob([`\uFEFF${DEFAULT_CSV_TEMPLATE}\n`], {
+      type: 'text/csv;charset=utf-8;',
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'template_import_user.csv';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleBulkImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (validImportRows.length === 0) {
+      onNotify('Tidak ada baris user valid yang siap diimpor.', 'error');
+      return;
+    }
+    if (validImportRows.length > 100) {
+      onNotify('Maksimal 100 user valid per sekali impor.', 'error');
+      return;
+    }
+
+    setImporting(true);
+    setImportResult(null);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        importedCount: number;
+        skippedCount: number;
+        errors: string[];
+      }>('/api/users/import', {
+        method: 'POST',
+        body: JSON.stringify({
+          defaultRole: importRole,
+          defaultUnit: importUnit,
+          active: importActive,
+          items: validImportRows.map((row) => ({
+            displayName: row.displayName,
+            nisn: row.nisn,
+            nis: row.nis,
+            birthPlace: row.birthPlace,
+            birthDate: row.birthDate,
+            username: row.username,
+            password: row.password,
+            unit: row.unit,
+            role: row.role,
+          })),
+        }),
+      });
+
+      setImportResult({
+        importedCount: res.importedCount,
+        skippedCount: res.skippedCount,
+        errors: res.errors || [],
+      });
+
+      if (res.importedCount > 0) {
+        await onRefresh();
+        onNotify(
+          res.errors?.length
+            ? `${res.importedCount} user berhasil diimpor, ${res.errors.length} baris dilewati.`
+            : `${res.importedCount} user berhasil diimpor dan siap login.`
+        );
+        if (!res.errors || res.errors.length === 0) {
+          setImportOpen(false);
+        }
+      } else {
+        onNotify(res.errors?.[0] || 'Semua baris impor gagal atau sudah terdaftar.', 'error');
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Gagal mengimpor user.', 'error');
+    } finally {
+      setImporting(false);
     }
   };
 
@@ -200,66 +531,79 @@ export const UsersTab: React.FC<UsersTabProps> = ({
                 <th className="px-4 py-3 font-semibold">Nama & Identitas</th>
                 <th className="px-4 py-3 font-semibold">Peran</th>
                 <th className="px-4 py-3 font-semibold">Unit / Kelas</th>
-                <th className="px-4 py-3 font-semibold">NIP / NIS</th>
+                <th className="px-4 py-3 font-semibold">NISN / NIS / NIP</th>
                 <th className="px-4 py-3 font-semibold">Password</th>
                 <th className="px-4 py-3 font-semibold">Status</th>
                 <th className="px-4 py-3 font-semibold text-right">Aksi</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {users.map((u) => (
-                <tr key={u.uid} className="hover:bg-slate-50/70">
-                  <td className="px-4 py-3">
-                    <div className="font-semibold text-slate-900">{u.displayName}</div>
-                    <div className="font-mono text-xs text-slate-500">
-                      {u.username ? `@${u.username}` : u.uid.slice(0, 12)}
-                    </div>
-                  </td>
-                  <td className="px-4 py-3 capitalize font-medium text-slate-700">{u.role}</td>
-                  <td className="px-4 py-3 text-slate-600">{u.unit || '—'}</td>
-                  <td className="px-4 py-3 font-mono text-xs text-slate-600">
-                    {u.idNumber || '—'}
-                  </td>
-                  <td className="px-4 py-3 text-xs text-slate-600">
-                    {u.username ? (
-                      <span className="font-mono tracking-wider text-slate-700">••••••</span>
-                    ) : (
-                      <span className="text-slate-400">Login Google</span>
-                    )}
-                  </td>
-                  <td className="px-4 py-3">
-                    <span
-                      className={`inline-block px-2.5 py-0.5 rounded-md text-xs font-medium border ${
-                        u.active
-                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                          : 'bg-slate-100 text-slate-500 border-slate-200'
-                      }`}
-                    >
-                      {u.active ? 'Aktif' : 'Nonaktif'}
-                    </span>
-                  </td>
-                  <td className="px-4 py-3 text-right">
-                    <div className="inline-flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => openEditUser(u)}
-                        className="p-1.5 rounded-lg text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 cursor-pointer"
+              {users.map((u) => {
+                const ttlText = [u.birthPlace, u.birthDate].filter(Boolean).join(', ');
+                return (
+                  <tr key={u.uid} className="hover:bg-slate-50/70">
+                    <td className="px-4 py-3">
+                      <div className="font-semibold text-slate-900">{u.displayName}</div>
+                      <div className="font-mono text-xs text-slate-500">
+                        {u.username ? `@${u.username}` : u.uid.slice(0, 12)}
+                      </div>
+                      {ttlText && (
+                        <div className="text-[11px] text-slate-400 mt-0.5">TTL: {ttlText}</div>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 capitalize font-medium text-slate-700">{u.role}</td>
+                    <td className="px-4 py-3 text-slate-600">{u.unit || '—'}</td>
+                    <td className="px-4 py-3 font-mono text-xs text-slate-600">
+                      {u.nisn || u.nis ? (
+                        <div className="space-y-0.5">
+                          {u.nisn && <div>NISN: {u.nisn}</div>}
+                          {u.nis && <div>NIS: {u.nis}</div>}
+                        </div>
+                      ) : (
+                        u.idNumber || '—'
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-xs text-slate-600">
+                      {u.username ? (
+                        <span className="font-mono tracking-wider text-slate-700">••••••</span>
+                      ) : (
+                        <span className="text-slate-400">Login Google</span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3">
+                      <span
+                        className={`inline-block px-2.5 py-0.5 rounded-md text-xs font-medium border ${
+                          u.active
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : 'bg-slate-100 text-slate-500 border-slate-200'
+                        }`}
                       >
-                        <Pencil className="w-4 h-4" />
-                      </button>
-                      {u.uid !== currentUserId && (
+                        {u.active ? 'Aktif' : 'Nonaktif'}
+                      </span>
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      <div className="inline-flex items-center gap-1">
                         <button
                           type="button"
-                          onClick={() => handleDeleteUser(u)}
-                          className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+                          onClick={() => openEditUser(u)}
+                          className="p-1.5 rounded-lg text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 cursor-pointer"
                         >
-                          <Trash2 className="w-4 h-4" />
+                          <Pencil className="w-4 h-4" />
                         </button>
-                      )}
-                    </div>
-                  </td>
-                </tr>
-              ))}
+                        {u.uid !== currentUserId && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteUser(u)}
+                            className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
               {invites.map((inv) => (
                 <tr key={`invite-${inv.id}`} className="hover:bg-slate-50/70 bg-amber-50/25">
                   <td className="px-4 py-3">
@@ -302,10 +646,11 @@ export const UsersTab: React.FC<UsersTabProps> = ({
         </div>
       </div>
 
+      {/* Add / Edit Single User Modal */}
       {modalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-lg overflow-hidden">
-            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100">
+            <div className="flex items-center justify-between gap-2 px-5 py-4 border-b border-slate-100">
               <h3 className="font-bold text-slate-900">
                 {editingKind === 'user'
                   ? 'Edit Akun Pengguna'
@@ -313,13 +658,25 @@ export const UsersTab: React.FC<UsersTabProps> = ({
                     ? 'Edit Undangan Akun'
                     : 'Tambah Akun Pengguna'}
               </h3>
-              <button
-                type="button"
-                onClick={() => setModalOpen(false)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-2">
+                {!editingKind && (
+                  <button
+                    type="button"
+                    onClick={openImportFromAddMenu}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    Import User
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setModalOpen(false)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
             <form onSubmit={handleSubmit} className="p-5 space-y-3.5 max-h-[82vh] overflow-y-auto">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -453,6 +810,54 @@ export const UsersTab: React.FC<UsersTabProps> = ({
                   </div>
                 )}
 
+                {editingKind !== 'invite' && (
+                  <>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">NISN</label>
+                      <input
+                        type="text"
+                        value={nisn}
+                        onChange={(e) => setNisn(e.target.value)}
+                        placeholder="0081234567"
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">NIS</label>
+                      <input
+                        type="text"
+                        value={nis}
+                        onChange={(e) => setNis(e.target.value)}
+                        placeholder="2024001"
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Tempat Lahir
+                      </label>
+                      <input
+                        type="text"
+                        value={birthPlace}
+                        onChange={(e) => setBirthPlace(e.target.value)}
+                        placeholder="Lamongan"
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Tanggal Lahir
+                      </label>
+                      <input
+                        type="date"
+                        value={birthDate}
+                        onChange={(e) => setBirthDate(e.target.value)}
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                      />
+                    </div>
+                  </>
+                )}
+
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
                     Unit / Kelas
@@ -461,15 +866,17 @@ export const UsersTab: React.FC<UsersTabProps> = ({
                     type="text"
                     value={unit}
                     onChange={(e) => setUnit(e.target.value)}
+                    placeholder="cth. X AKL 1 / Guru Produktif"
                     className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">NIP / NIS</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">NIP / No. ID</label>
                   <input
                     type="text"
                     value={idNumber}
                     onChange={(e) => setIdNumber(e.target.value)}
+                    placeholder="Opsional jika sudah isi NIS"
                     className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono"
                   />
                 </div>
@@ -522,6 +929,246 @@ export const UsersTab: React.FC<UsersTabProps> = ({
                   className="px-4 py-2 rounded-xl text-sm font-semibold bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white cursor-pointer"
                 >
                   {saving ? 'Menyimpan...' : 'Simpan Akun'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk Import User Modal */}
+      {importOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-4xl overflow-hidden flex flex-col max-h-[92vh]">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center">
+                  <FileSpreadsheet className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-slate-900">Import Data User Massal</h3>
+                  <p className="text-xs text-slate-500">
+                    Format kolom: Nama, NISN, NIS, Tempat Lahir, Tanggal Lahir, Username, Password
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImportOpen(false);
+                    openCreate();
+                  }}
+                  className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-medium text-slate-600 hover:bg-slate-50 cursor-pointer"
+                >
+                  Tambah 1 User
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setImportOpen(false)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            <form onSubmit={handleBulkImport} className="p-5 space-y-4 overflow-y-auto">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-slate-50 border border-slate-200 rounded-xl p-3.5">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Peran Default Akun
+                  </label>
+                  <select
+                    value={importRole}
+                    onChange={(e) => setImportRole(e.target.value as SystemRole)}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white"
+                  >
+                    {SYSTEM_ROLES.map((r) => (
+                      <option key={r.value} value={r.value}>
+                        {r.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Unit / Kelas Default (Opsional)
+                  </label>
+                  <input
+                    type="text"
+                    value={importUnit}
+                    onChange={(e) => setImportUnit(e.target.value)}
+                    placeholder="cth. X AKL 1 / SMKN 1 Sambeng"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white"
+                  />
+                </div>
+                <div className="flex items-end pb-2">
+                  <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={importActive}
+                      onChange={(e) => setImportActive(e.target.checked)}
+                      className="rounded border-slate-300"
+                    />
+                    Langsung aktifkan akun
+                  </label>
+                </div>
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <label className="block text-xs font-medium text-slate-700">
+                  Unggah File .CSV / .TSV atau Tempel Data dari Excel
+                </label>
+                <button
+                  type="button"
+                  onClick={handleDownloadTemplate}
+                  className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-indigo-600 inline-flex items-center gap-1.5 cursor-pointer self-start sm:self-auto"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Unduh Template CSV
+                </button>
+              </div>
+
+              <div>
+                <input
+                  type="file"
+                  accept=".csv,.tsv,.txt,text/csv,text/plain"
+                  onChange={handleImportFileUpload}
+                  className="block w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100 mb-2.5"
+                />
+                <textarea
+                  rows={5}
+                  value={importText}
+                  onChange={(e) => {
+                    setImportText(e.target.value);
+                    setImportResult(null);
+                  }}
+                  placeholder="nama,nisn,nis,tempat_lahir,tanggal_lahir,username,password"
+                  className="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-xs font-mono"
+                />
+                <p className="text-[11px] text-slate-400 mt-1">
+                  Mendukung pemisah koma (,), titik koma (;) dari Excel Indonesia, maupun salin-tempel
+                  langsung dari baris Excel/Spreadsheet (Tab). Maksimal 100 user per proses.
+                </p>
+              </div>
+
+              <div className="border border-slate-200 rounded-xl overflow-hidden">
+                <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs font-semibold text-slate-700">
+                  <span>
+                    Pratinjau Data ({parsedImportRows.length} baris · {validImportRows.length} siap
+                    impor)
+                  </span>
+                  {parsedImportRows.length > validImportRows.length && (
+                    <span className="text-rose-600">
+                      {parsedImportRows.length - validImportRows.length} baris perlu diperbaiki
+                    </span>
+                  )}
+                </div>
+                <div className="max-h-56 overflow-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50/70 text-slate-500 sticky top-0">
+                      <tr>
+                        <th className="px-3 py-2">#</th>
+                        <th className="px-3 py-2">Nama</th>
+                        <th className="px-3 py-2">NISN</th>
+                        <th className="px-3 py-2">NIS</th>
+                        <th className="px-3 py-2">Tempat, Tgl Lahir</th>
+                        <th className="px-3 py-2">Username</th>
+                        <th className="px-3 py-2">Password</th>
+                        <th className="px-3 py-2">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {parsedImportRows.length === 0 ? (
+                        <tr>
+                          <td colSpan={8} className="px-3 py-6 text-center text-slate-400">
+                            Belum ada baris data terdeteksi.
+                          </td>
+                        </tr>
+                      ) : (
+                        parsedImportRows.slice(0, 100).map((row) => (
+                          <tr
+                            key={`${row.rowNum}-${row.username}-${row.displayName}`}
+                            className={row.error ? 'bg-rose-50/40' : ''}
+                          >
+                            <td className="px-3 py-1.5 text-slate-400 font-mono">{row.rowNum}</td>
+                            <td className="px-3 py-1.5 font-medium text-slate-900">
+                              {row.displayName || '—'}
+                            </td>
+                            <td className="px-3 py-1.5 font-mono text-slate-600">
+                              {row.nisn || '—'}
+                            </td>
+                            <td className="px-3 py-1.5 font-mono text-slate-600">
+                              {row.nis || '—'}
+                            </td>
+                            <td className="px-3 py-1.5 text-slate-600">
+                              {[row.birthPlace, row.birthDate].filter(Boolean).join(', ') || '—'}
+                            </td>
+                            <td className="px-3 py-1.5 font-mono text-indigo-700">
+                              {row.username || '—'}
+                            </td>
+                            <td className="px-3 py-1.5 font-mono text-slate-600">
+                              {row.password ? '••••••' : '—'}
+                            </td>
+                            <td className="px-3 py-1.5">
+                              {row.error ? (
+                                <span className="inline-flex items-center gap-1 text-rose-600 font-medium">
+                                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                                  {row.error}
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                  Siap
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {importResult && (
+                <div
+                  className={`rounded-xl border p-3 text-xs space-y-1.5 ${
+                    importResult.errors.length > 0
+                      ? 'bg-amber-50 border-amber-200 text-amber-900'
+                      : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                  }`}
+                >
+                  <div className="font-semibold">
+                    Hasil Impor: {importResult.importedCount} akun berhasil dibuat
+                    {importResult.skippedCount > 0 ? `, ${importResult.skippedCount} dilewati` : ''}.
+                  </div>
+                  {importResult.errors.length > 0 && (
+                    <ul className="list-disc pl-4 space-y-0.5 max-h-24 overflow-y-auto">
+                      {importResult.errors.map((errMsg, idx) => (
+                        <li key={idx}>{errMsg}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setImportOpen(false)}
+                  className="px-4 py-2 rounded-xl text-sm font-medium text-slate-600 hover:bg-slate-100 cursor-pointer"
+                >
+                  Tutup
+                </button>
+                <button
+                  type="submit"
+                  disabled={importing || validImportRows.length === 0 || validImportRows.length > 100}
+                  className="px-4 py-2 rounded-xl text-sm font-semibold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Upload className="w-4 h-4" />
+                  {importing ? 'Mengimpor User...' : `Import ${validImportRows.length} User`}
                 </button>
               </div>
             </form>

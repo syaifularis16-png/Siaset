@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import {
   LayoutGrid,
@@ -23,7 +23,11 @@ import { authApi, formatApiError } from './lib/api';
 import { auth } from './lib/firebase';
 import { getUserScheduleConflictNotifications } from './lib/scheduleConflicts';
 import {
+  getCachedBranding,
+  getCachedSession,
+  getCachedSnapshot,
   resolveFirebaseSession,
+  setCachedSnapshot,
   subscribeFirestoreBranding,
   subscribeFirestoreSnapshot,
 } from './lib/firebaseBackend';
@@ -36,16 +40,37 @@ import {
 } from './types';
 import { AuthScreen } from './components/AuthScreen';
 import { OverviewTab } from './components/OverviewTab';
-import { AssetsTab } from './components/AssetsTab';
-import { LoansTab } from './components/LoansTab';
-import { SchedulesTab } from './components/SchedulesTab';
-import { MaintenancesTab } from './components/MaintenancesTab';
-import { AttendancesTab } from './components/AttendancesTab';
-import { UsersTab } from './components/UsersTab';
-import { ReportsTab } from './components/ReportsTab';
-import { ProfileTab } from './components/ProfileTab';
-import { BrandingModal } from './components/BrandingModal';
-import { ReturnsTab } from './components/ReturnsTab';
+
+const AssetsTab = lazy(() =>
+  import('./components/AssetsTab').then((m) => ({ default: m.AssetsTab }))
+);
+const LoansTab = lazy(() =>
+  import('./components/LoansTab').then((m) => ({ default: m.LoansTab }))
+);
+const SchedulesTab = lazy(() =>
+  import('./components/SchedulesTab').then((m) => ({ default: m.SchedulesTab }))
+);
+const MaintenancesTab = lazy(() =>
+  import('./components/MaintenancesTab').then((m) => ({ default: m.MaintenancesTab }))
+);
+const AttendancesTab = lazy(() =>
+  import('./components/AttendancesTab').then((m) => ({ default: m.AttendancesTab }))
+);
+const UsersTab = lazy(() =>
+  import('./components/UsersTab').then((m) => ({ default: m.UsersTab }))
+);
+const ReportsTab = lazy(() =>
+  import('./components/ReportsTab').then((m) => ({ default: m.ReportsTab }))
+);
+const ProfileTab = lazy(() =>
+  import('./components/ProfileTab').then((m) => ({ default: m.ProfileTab }))
+);
+const BrandingModal = lazy(() =>
+  import('./components/BrandingModal').then((m) => ({ default: m.BrandingModal }))
+);
+const ReturnsTab = lazy(() =>
+  import('./components/ReturnsTab').then((m) => ({ default: m.ReturnsTab }))
+);
 
 type TabKey =
   | 'overview'
@@ -101,13 +126,16 @@ export function App() {
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [privateInfo, setPrivateInfo] = useState<UserPrivateInfo | null>(null);
   const [data, setData] = useState<AppDataSnapshot>(EMPTY_SNAPSHOT);
-  const [branding, setBranding] = useState<BrandingSettings>(DEFAULT_BRANDING);
+  const [branding, setBranding] = useState<BrandingSettings>(
+    () => getCachedBranding() ?? DEFAULT_BRANDING
+  );
   const [brandingModalOpen, setBrandingModalOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<TabKey>('overview');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
   const profileUidRef = useRef<string | null>(null);
+  const liveSnapshotActiveRef = useRef(false);
   const notifiedConflictKeysRef = useRef<Set<string>>(new Set());
   const notifContainerRef = useRef<HTMLDivElement | null>(null);
   profileUidRef.current = profile?.uid ?? null;
@@ -141,7 +169,7 @@ export function App() {
     };
   }, []);
 
-  // Auth state observer
+  // Auth state observer (hydrates cached session + snapshot immediately while verifying live)
   useEffect(() => {
     let cancelled = false;
     const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
@@ -161,12 +189,30 @@ export function App() {
         return;
       }
 
+      const cachedSession = getCachedSession(firebaseUser.uid);
+      const cachedSnap = getCachedSnapshot(firebaseUser.uid);
+      if (cachedSession && !cancelled) {
+        profileUidRef.current = firebaseUser.uid;
+        setProfile(cachedSession.profile);
+        setPrivateInfo(cachedSession.privateInfo);
+        if (cachedSnap) {
+          setData(cachedSnap);
+        }
+        setOnboardingUser(null);
+        setAuthNotice(null);
+        setBooting(false);
+      }
+
       try {
         const res = await resolveFirebaseSession(firebaseUser);
         if (cancelled) return;
         if (res.status === 'ready') {
           setProfile(res.profile);
           setPrivateInfo(res.privateInfo);
+          if (!cachedSnap) {
+            const snapFromCache = getCachedSnapshot(firebaseUser.uid);
+            if (snapFromCache) setData(snapFromCache);
+          }
           setOnboardingUser(null);
           setAuthNotice(null);
           setActiveTab((prev) => {
@@ -183,14 +229,18 @@ export function App() {
         } else {
           setProfile(null);
           setPrivateInfo(null);
+          setData(EMPTY_SNAPSHOT);
           setOnboardingUser({ email: res.email, displayName: res.displayName });
         }
       } catch (err) {
         if (!cancelled) {
           setProfile(null);
           setPrivateInfo(null);
+          setData(EMPTY_SNAPSHOT);
           setOnboardingUser(null);
-          setAuthNotice(formatApiError(err, 'Gagal memverifikasi sesi pengguna.'));
+          if (auth.currentUser) {
+            setAuthNotice(formatApiError(err, 'Gagal memverifikasi sesi pengguna.'));
+          }
         }
       } finally {
         if (!cancelled) setBooting(false);
@@ -205,17 +255,22 @@ export function App() {
 
   // Real-time Firestore data listeners (only when authenticated and profile ready)
   const profileUid = profile?.uid ?? null;
+  const profileRole = profile?.role ?? 'pengguna';
   const isAdmin = profile?.role === 'admin';
 
   useEffect(() => {
-    if (!profileUid) return;
+    if (!profileUid) {
+      liveSnapshotActiveRef.current = false;
+      return;
+    }
     let active = true;
     let unsub: (() => void) | null = null;
     const timer = setTimeout(() => {
       if (!active) return;
+      liveSnapshotActiveRef.current = true;
       unsub = subscribeFirestoreSnapshot(
         profileUid,
-        isAdmin,
+        profileRole,
         (updater) => setData(updater),
         (err) => {
           if (!active || !auth.currentUser) return;
@@ -225,16 +280,26 @@ export function App() {
     }, 0);
     return () => {
       active = false;
+      liveSnapshotActiveRef.current = false;
       clearTimeout(timer);
       if (unsub) unsub();
     };
-  }, [profileUid, isAdmin, notify]);
+  }, [profileUid, profileRole, notify]);
+
+  // Persist snapshot asynchronously to local cache for instant next load
+  useEffect(() => {
+    if (!profileUid) return;
+    const timer = setTimeout(() => {
+      setCachedSnapshot(profileUid, data);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [profileUid, data]);
 
   const refreshSnapshot = useCallback(async () => {
-    if (!profileUid) return;
-    const snapshot = await authApi.fetchSnapshot(isAdmin);
+    if (!profileUid || liveSnapshotActiveRef.current) return;
+    const snapshot = await authApi.fetchSnapshot(profileRole);
     setData(snapshot);
-  }, [profileUid, isAdmin]);
+  }, [profileUid, profileRole]);
 
   const myScheduleConflicts = React.useMemo(
     () => (profileUid ? getUserScheduleConflictNotifications(data.schedules, profileUid) : []),
@@ -275,6 +340,7 @@ export function App() {
   }, [notifOpen]);
 
   const handleLogout = async () => {
+    profileUidRef.current = null;
     notifiedConflictKeysRef.current.clear();
     setNotifOpen(false);
     setProfile(null);
@@ -310,6 +376,10 @@ export function App() {
         onboardingUser={onboardingUser}
         onAuthenticated={(nextProfile, nextPrivate) => {
           profileUidRef.current = nextProfile.uid;
+          const cachedSnap = getCachedSnapshot(nextProfile.uid);
+          if (cachedSnap) {
+            setData(cachedSnap);
+          }
           setProfile(nextProfile);
           setPrivateInfo(nextPrivate);
           setOnboardingUser(null);
@@ -727,90 +797,98 @@ export function App() {
               onNavigate={selectTab}
             />
           )}
-          {effectiveTab === 'assets' && (
-            <AssetsTab
-              assets={data.assets}
-              loans={data.loans}
-              assetLocks={data.assetLocks}
-              maintenances={data.maintenances}
-              branding={branding}
-              isAdmin={isAdmin}
-              onRefresh={refreshSnapshot}
-              onNotify={notify}
-            />
-          )}
-          {effectiveTab === 'loans' && (
-            <LoansTab
-              loans={data.loans}
-              assets={data.assets}
-              assetLocks={data.assetLocks}
-              profile={profile}
-              branding={branding}
-              isAdmin={isAdmin}
-              onRefresh={refreshSnapshot}
-              onNotify={notify}
-            />
-          )}
-          {effectiveTab === 'returns' && (
-            <ReturnsTab
-              loans={data.loans}
-              assets={data.assets}
-              profile={profile}
-              isAdmin={isAdmin}
-              onRefresh={refreshSnapshot}
-              onNotify={notify}
-            />
-          )}
-          {effectiveTab === 'schedules' && (
-            <SchedulesTab
-              schedules={data.schedules}
-              profile={profile}
-              isAdmin={isAdmin}
-              onRefresh={refreshSnapshot}
-              onNotify={notify}
-            />
-          )}
-          {effectiveTab === 'maintenances' && (
-            <MaintenancesTab
-              maintenances={data.maintenances}
-              assets={data.assets}
-              profile={profile}
-              isAdmin={isAdmin}
-              onRefresh={refreshSnapshot}
-              onNotify={notify}
-            />
-          )}
-          {effectiveTab === 'attendances' && (
-            <AttendancesTab
-              attendances={data.attendances}
-              profile={profile}
-              isAdmin={isAdmin}
-              onRefresh={refreshSnapshot}
-              onNotify={notify}
-            />
-          )}
-          {effectiveTab === 'users' && isAdmin && (
-            <UsersTab
-              users={data.users}
-              invites={data.invites}
-              currentUserId={profile.uid}
-              onRefresh={refreshSnapshot}
-              onNotify={notify}
-            />
-          )}
-          {effectiveTab === 'reports' && <ReportsTab data={data} branding={branding} />}
-          {effectiveTab === 'profile' && (
-            <ProfileTab
-              profile={profile}
-              privateInfo={privateInfo}
-              onProfileUpdated={(nextProfile, nextPrivate) => {
-                setProfile(nextProfile);
-                setPrivateInfo(nextPrivate);
-                void refreshSnapshot();
-              }}
-              onNotify={notify}
-            />
-          )}
+          <Suspense
+            fallback={
+              <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-sm text-slate-500">
+                Memuat modul...
+              </div>
+            }
+          >
+            {effectiveTab === 'assets' && (
+              <AssetsTab
+                assets={data.assets}
+                loans={data.loans}
+                assetLocks={data.assetLocks}
+                maintenances={data.maintenances}
+                branding={branding}
+                isAdmin={isAdmin}
+                onRefresh={refreshSnapshot}
+                onNotify={notify}
+              />
+            )}
+            {effectiveTab === 'loans' && (
+              <LoansTab
+                loans={data.loans}
+                assets={data.assets}
+                assetLocks={data.assetLocks}
+                profile={profile}
+                branding={branding}
+                isAdmin={isAdmin}
+                onRefresh={refreshSnapshot}
+                onNotify={notify}
+              />
+            )}
+            {effectiveTab === 'returns' && (
+              <ReturnsTab
+                loans={data.loans}
+                assets={data.assets}
+                profile={profile}
+                isAdmin={isAdmin}
+                onRefresh={refreshSnapshot}
+                onNotify={notify}
+              />
+            )}
+            {effectiveTab === 'schedules' && (
+              <SchedulesTab
+                schedules={data.schedules}
+                profile={profile}
+                isAdmin={isAdmin}
+                onRefresh={refreshSnapshot}
+                onNotify={notify}
+              />
+            )}
+            {effectiveTab === 'maintenances' && (
+              <MaintenancesTab
+                maintenances={data.maintenances}
+                assets={data.assets}
+                profile={profile}
+                isAdmin={isAdmin}
+                onRefresh={refreshSnapshot}
+                onNotify={notify}
+              />
+            )}
+            {effectiveTab === 'attendances' && (
+              <AttendancesTab
+                attendances={data.attendances}
+                profile={profile}
+                isAdmin={isAdmin}
+                onRefresh={refreshSnapshot}
+                onNotify={notify}
+              />
+            )}
+            {effectiveTab === 'users' && isAdmin && (
+              <UsersTab
+                users={data.users}
+                invites={data.invites}
+                currentUserId={profile.uid}
+                onRefresh={refreshSnapshot}
+                onNotify={notify}
+              />
+            )}
+            {effectiveTab === 'reports' && <ReportsTab data={data} branding={branding} />}
+            {effectiveTab === 'profile' && (
+              <ProfileTab
+                profile={profile}
+                privateInfo={privateInfo}
+                onProfileUpdated={(nextProfile, nextPrivate) => {
+                  setProfile(nextProfile);
+                  setPrivateInfo(nextPrivate);
+                  void refreshSnapshot();
+                }}
+                onNotify={notify}
+              />
+            )}
+          </Suspense>
         </main>
 
         <footer className="py-4 px-6 text-center text-xs text-slate-400">
@@ -818,13 +896,17 @@ export function App() {
         </footer>
       </div>
 
-      <BrandingModal
-        open={brandingModalOpen}
-        branding={branding}
-        onClose={() => setBrandingModalOpen(false)}
-        onSaved={setBranding}
-        onNotify={notify}
-      />
+      {brandingModalOpen && (
+        <Suspense fallback={null}>
+          <BrandingModal
+            open={brandingModalOpen}
+            branding={branding}
+            onClose={() => setBrandingModalOpen(false)}
+            onSaved={setBranding}
+            onNotify={notify}
+          />
+        </Suspense>
+      )}
 
       {toast && (
         <div className="fixed bottom-5 right-5 z-50">
