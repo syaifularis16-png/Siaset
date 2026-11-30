@@ -183,6 +183,16 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidGoogleSheetSettings(data) {
+      return data.keys().hasAll(['sheetUrl', 'webAppUrl', 'autoSync', 'lastSyncAt', 'updatedAt'])
+        && data.keys().hasOnly(['sheetUrl', 'webAppUrl', 'autoSync', 'lastSyncAt', 'updatedAt'])
+        && data.sheetUrl is string && data.sheetUrl.size() <= 500 && (data.sheetUrl == '' || data.sheetUrl.matches('^https://docs\\.google\\.com/spreadsheets/.*'))
+        && data.webAppUrl is string && data.webAppUrl.size() <= 500 && (data.webAppUrl == '' || data.webAppUrl.matches('^https://script\\.google\\.com/macros/.*'))
+        && data.autoSync is bool
+        && data.lastSyncAt is string && data.lastSyncAt.size() <= 40
+        && data.updatedAt is timestamp;
+    }
+
     function isValidSchedule(data) {
       return data.keys().hasAll(['date', 'startTime', 'endTime', 'activity', 'requesterId', 'requesterName', 'requesterRole', 'unit', 'status', 'labScope', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['venue', 'date', 'endDate', 'startTime', 'endTime', 'lessonPeriod', 'activity', 'setupType', 'participantCount', 'equipmentNeeds', 'notes', 'adminNotes', 'requesterId', 'requesterName', 'requesterRole', 'unit', 'status', 'labScope', 'createdAt', 'updatedAt'])
@@ -546,14 +556,16 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(attendanceId);
     }
 
-    // Collection: settings (Application branding settings)
+    // Collection: settings (Application branding & admin-only Google Sheet settings)
     match /settings/{docId} {
-      allow get: if docId == 'branding';
+      allow get: if docId == 'branding' || (isAdmin() && docId == 'google_sheet');
       allow list: if false;
       allow create, update: if isAdmin()
-        && docId == 'branding'
-        && isValidBrandingSettings(incoming())
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          (docId == 'branding' && isValidBrandingSettings(incoming()))
+          || (docId == 'google_sheet' && isValidGoogleSheetSettings(incoming()))
+        );
       allow delete: if false;
     }
   }

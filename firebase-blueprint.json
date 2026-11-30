@@ -709,6 +709,33 @@
       },
       "required": ["appName", "appSubtitle", "schoolName", "updatedAt"]
     },
+    "GoogleSheetSettings": {
+      "title": "GoogleSheetSettings",
+      "description": "Admin-only Google Sheet and Apps Script Web App synchronization settings.",
+      "type": "object",
+      "properties": {
+        "sheetUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "webAppUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "autoSync": {
+          "type": "boolean"
+        },
+        "lastSyncAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["sheetUrl", "webAppUrl", "autoSync", "lastSyncAt", "updatedAt"]
+    },
     "AssetLock": {
       "title": "AssetLock",
       "description": "Non-PII lock record indicating an inventory asset has an active approved or borrowed loan and cannot be borrowed by others.",
@@ -795,7 +822,7 @@
     },
     "/settings/{docId}": {
       "schema": { "$ref": "#/entities/BrandingSettings" },
-      "description": "Publicly readable, admin-writable application branding settings."
+      "description": "Application settings (publicly readable branding and admin-only Google Sheet sync settings)."
     }
   }
 }

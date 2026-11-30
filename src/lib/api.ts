@@ -1,6 +1,7 @@
 import type {
   AppDataSnapshot,
   BrandingSettings,
+  GoogleSheetSettings,
   SystemRole,
   UserPrivateInfo,
   UserProfile,
@@ -8,8 +9,10 @@ import type {
 import {
   fetchFirestoreSnapshot,
   getFirestoreBranding,
+  getGoogleSheetSettings,
   handleFirebaseApiRequest,
   saveFirestoreBranding,
+  saveGoogleSheetSettings,
   signOutFirebase,
   updateOwnProfile,
 } from './firebaseBackend';
@@ -90,6 +93,20 @@ export const brandingApi = {
       return await saveFirestoreBranding(payload);
     } catch (err) {
       throw new ApiError(formatApiError(err, 'Gagal menyimpan identitas aplikasi.'), 400);
+    }
+  },
+};
+
+export const googleSheetApi = {
+  get: () => getGoogleSheetSettings(),
+  update: async (payload: GoogleSheetSettings): Promise<GoogleSheetSettings> => {
+    try {
+      return await saveGoogleSheetSettings(payload);
+    } catch (err) {
+      throw new ApiError(
+        formatApiError(err, 'Gagal menyimpan pengaturan Google Sheet.'),
+        400
+      );
     }
   },
 };

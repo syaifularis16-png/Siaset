@@ -339,8 +339,8 @@ export async function handleLocalApiRequest<T>(
     if (!displayName || !username || username.length < 2) {
       throw localHttpError('Nama lengkap dan username minimal 2 karakter wajib diisi.', 400);
     }
-    if (password.length < 6) {
-      throw localHttpError('Kata sandi minimal harus 6 karakter.', 400);
+    if (!password) {
+      throw localHttpError('Kata sandi wajib diisi.', 400);
     }
 
     const uid = genId();
@@ -450,9 +450,6 @@ export async function handleLocalApiRequest<T>(
 
     let passwordUpdated = false;
     if (newPassword) {
-      if (newPassword.length < 6) {
-        throw localHttpError('Kata sandi baru minimal harus 6 karakter.', 400);
-      }
       current.passwordHash = await hashPassword(newPassword);
       passwordUpdated = true;
     }
@@ -1129,8 +1126,8 @@ export async function handleLocalApiRequest<T>(
         errors.push(`Baris ${rowNum} (${displayName}): Username tidak valid atau kosong.`);
         continue;
       }
-      if (password.length < 6) {
-        errors.push(`Baris ${rowNum} (${displayName}): Password minimal 6 karakter.`);
+      if (!password) {
+        errors.push(`Baris ${rowNum} (${displayName}): Password wajib diisi.`);
         continue;
       }
       if (state.users.some((u) => u.username === username)) {
@@ -1181,8 +1178,8 @@ export async function handleLocalApiRequest<T>(
     if (!displayName || !username || username.length < 2) {
       throw localHttpError('Nama lengkap dan username minimal 2 karakter wajib diisi.', 400);
     }
-    if (password.length < 6) {
-      throw localHttpError('Password masuk minimal harus 6 karakter.', 400);
+    if (!password) {
+      throw localHttpError('Password masuk wajib diisi.', 400);
     }
     if (!ALLOWED_ROLES.has(role)) {
       throw localHttpError('Peran akses sistem tidak valid.', 400);
@@ -1246,9 +1243,6 @@ export async function handleLocalApiRequest<T>(
     }
     const newPassword = typeof body.newPassword === 'string' ? body.newPassword.trim() : '';
     if (newPassword) {
-      if (newPassword.length < 6) {
-        throw localHttpError('Password baru minimal harus 6 karakter.', 400);
-      }
       existing.passwordHash = await hashPassword(newPassword);
     }
     const nisn = body.nisn !== undefined ? clampStr(body.nisn, 30) : existing.nisn ?? '';

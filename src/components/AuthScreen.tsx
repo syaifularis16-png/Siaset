@@ -435,10 +435,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 <input
                   type={showRegPassword ? 'text' : 'password'}
                   required
-                  minLength={6}
                   value={regPassword}
                   onChange={(e) => setRegPassword(e.target.value)}
-                  placeholder="Minimal 6 karakter"
+                  placeholder="Masukkan kata sandi"
                   className="w-full pl-3.5 pr-10 py-2 rounded-xl bg-white border border-slate-300 text-sm text-slate-900 placeholder-slate-400 focus:outline-none focus:border-slate-900"
                 />
                 <button

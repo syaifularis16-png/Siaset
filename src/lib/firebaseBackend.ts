@@ -41,6 +41,7 @@ import {
   ASSET_CATEGORIES,
   ASSET_CONDITIONS,
   DEFAULT_BRANDING,
+  DEFAULT_GOOGLE_SHEET_SETTINGS,
   LOAN_STATUSES,
   MAINTENANCE_STATUSES,
   PERSON_ROLES,
@@ -53,6 +54,7 @@ import {
   type AssetLock,
   type Attendance,
   type BrandingSettings,
+  type GoogleSheetSettings,
   type LabSchedule,
   type Loan,
   type LoanStatus,
@@ -179,6 +181,19 @@ async function decryptEmailEnvelope(
     toArrayBuffer(cipher)
   );
   return new TextDecoder().decode(plainBuf);
+}
+
+async function toFirebaseAuthPassword(rawPassword: string): Promise<string> {
+  if (rawPassword.length >= 6) return rawPassword;
+  const bytes = new TextEncoder().encode(`sipalak-auth-v1:${rawPassword}`);
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    const hex = Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    return `sp_${hex.slice(0, 29)}`;
+  }
+  return `sp_${bytesToBase64(bytes)}`;
 }
 
 const USERNAME_EMAIL_CACHE_PREFIX = 'sipalak_uemail:';
@@ -674,8 +689,10 @@ export async function signInWithUsernameOrEmail(
     throw new Error('Nama pengguna dan kata sandi wajib diisi.');
   }
 
+  const authPassword = await toFirebaseAuthPassword(password);
+
   if (raw.includes('@')) {
-    const res = await signInWithEmailAndPassword(auth, raw.toLowerCase(), password);
+    const res = await signInWithEmailAndPassword(auth, raw.toLowerCase(), authPassword);
     return res.user;
   }
 
@@ -688,7 +705,7 @@ export async function signInWithUsernameOrEmail(
   const cachedEmail = getCachedUsernameEmail(usernameKey);
   if (cachedEmail) {
     try {
-      const res = await signInWithEmailAndPassword(auth, cachedEmail, password);
+      const res = await signInWithEmailAndPassword(auth, cachedEmail, authPassword);
       return res.user;
     } catch (err) {
       const code = (err as { code?: string })?.code;
@@ -709,13 +726,13 @@ export async function signInWithUsernameOrEmail(
         throw err;
       }
       setCachedUsernameEmail(usernameKey, freshEmail);
-      const res = await signInWithEmailAndPassword(auth, freshEmail, password);
+      const res = await signInWithEmailAndPassword(auth, freshEmail, authPassword);
       return res.user;
     }
   }
 
   const loginEmail = await resolveUsernameLoginEmail(usernameKey, password);
-  const res = await signInWithEmailAndPassword(auth, loginEmail, password);
+  const res = await signInWithEmailAndPassword(auth, loginEmail, authPassword);
   setCachedUsernameEmail(usernameKey, loginEmail);
   return res.user;
 }
@@ -794,8 +811,8 @@ export async function registerWithUsernamePassword(input: {
   if (!usernameKey) {
     throw new Error('Nama pengguna wajib diisi (huruf kecil, angka, titik, atau strip).');
   }
-  if (!password || password.length < 6) {
-    throw new Error('Kata sandi minimal 6 karakter.');
+  if (!password) {
+    throw new Error('Kata sandi wajib diisi.');
   }
 
   const envRef = doc(db, 'username_auth', usernameKey);
@@ -809,8 +826,10 @@ export async function registerWithUsernamePassword(input: {
       ? optionalEmail
       : `${usernameKey}@sipalak.smkn1sambeng.local`;
 
+  const authPassword = await toFirebaseAuthPassword(password);
+
   const task = (async () => {
-    const cred = await createUserWithEmailAndPassword(auth, authEmail, password);
+    const cred = await createUserWithEmailAndPassword(auth, authEmail, authPassword);
     const uid = cred.user.uid;
     const userDocRef = doc(db, 'users', uid);
     const privateDocRef = doc(db, 'users', uid, 'private', 'info');
@@ -1351,6 +1370,60 @@ export async function saveFirestoreBranding(next: BrandingSettings): Promise<Bra
   }
 }
 
+export async function getGoogleSheetSettings(): Promise<GoogleSheetSettings> {
+  const path = 'settings/google_sheet';
+  try {
+    const snap = await getDoc(doc(db, 'settings', 'google_sheet'));
+    if (!snap.exists()) {
+      return { ...DEFAULT_GOOGLE_SHEET_SETTINGS };
+    }
+    const d = snap.data();
+    return {
+      sheetUrl: clampStr(d.sheetUrl, 500),
+      webAppUrl: clampStr(d.webAppUrl, 500),
+      autoSync: Boolean(d.autoSync),
+      lastSyncAt: clampStr(d.lastSyncAt, 40),
+    };
+  } catch (err) {
+    logFirestoreError(err, OperationType.GET, path);
+    return { ...DEFAULT_GOOGLE_SHEET_SETTINGS };
+  }
+}
+
+export async function saveGoogleSheetSettings(
+  next: GoogleSheetSettings
+): Promise<GoogleSheetSettings> {
+  const sheetUrl = clampStr(next.sheetUrl, 500);
+  const webAppUrl = clampStr(next.webAppUrl, 500);
+  const autoSync = Boolean(next.autoSync);
+  const lastSyncAt = clampStr(next.lastSyncAt, 40);
+
+  if (sheetUrl && !/^https:\/\/docs\.google\.com\/spreadsheets\/.+/.test(sheetUrl)) {
+    throw new Error(
+      'Link Google Sheet harus berawalan https://docs.google.com/spreadsheets/...'
+    );
+  }
+  if (webAppUrl && !/^https:\/\/script\.google\.com\/macros\/.+/.test(webAppUrl)) {
+    throw new Error(
+      'URL Web App Code.gs harus berawalan https://script.google.com/macros/...'
+    );
+  }
+
+  const path = 'settings/google_sheet';
+  try {
+    await setDoc(doc(db, 'settings', 'google_sheet'), {
+      sheetUrl,
+      webAppUrl,
+      autoSync,
+      lastSyncAt,
+      updatedAt: serverTimestamp(),
+    });
+    return { sheetUrl, webAppUrl, autoSync, lastSyncAt };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
 export async function fetchFirestoreSnapshot(
   uid: string,
   roleOrIsAdmin: boolean | SystemRole
@@ -1783,18 +1856,16 @@ export async function updateOwnProfile(payload: Record<string, unknown>): Promis
   let passwordUpdated = false;
   const newPassword = typeof payload.newPassword === 'string' ? payload.newPassword : '';
   if (newPassword) {
-    if (newPassword.length < 6) {
-      throw new Error('Kata sandi baru minimal 6 karakter.');
-    }
     const authEmail = (user.email || email || '').trim().toLowerCase();
     if (!authEmail) {
       throw new Error('Akun ini belum memiliki alamat email untuk login kata sandi.');
     }
+    const authNewPassword = await toFirebaseAuthPassword(newPassword);
     const hasPasswordProvider = user.providerData.some((p) => p.providerId === 'password');
     if (hasPasswordProvider) {
-      await updatePassword(user, newPassword);
+      await updatePassword(user, authNewPassword);
     } else {
-      const cred = EmailAuthProvider.credential(authEmail, newPassword);
+      const cred = EmailAuthProvider.credential(authEmail, authNewPassword);
       await linkWithCredential(user, cred);
     }
 
@@ -2822,8 +2893,8 @@ export async function handleFirebaseApiRequest<T>(
         errors.push(`Baris ${rowNum} (${displayName}): Username tidak valid atau kosong.`);
         return;
       }
-      if (password.length < 6) {
-        errors.push(`Baris ${rowNum} (${displayName}): Password minimal 6 karakter.`);
+      if (!password) {
+        errors.push(`Baris ${rowNum} (${displayName}): Password wajib diisi.`);
         return;
       }
       if (seenUsernames.has(username)) {
@@ -2885,8 +2956,38 @@ export async function handleFirebaseApiRequest<T>(
       for (const c of readyCandidates) {
         const authEmail = `${c.username}@sipalak.smkn1sambeng.local`;
         try {
-          const cred = await createUserWithEmailAndPassword(secondaryAuth, authEmail, c.password);
-          const newUid = cred.user.uid;
+          const authPassword = await toFirebaseAuthPassword(c.password);
+          let newUid = '';
+          try {
+            const cred = await createUserWithEmailAndPassword(
+              secondaryAuth,
+              authEmail,
+              authPassword
+            );
+            newUid = cred.user.uid;
+          } catch (authErr) {
+            const authCode = (authErr as { code?: string })?.code;
+            if (authCode === 'auth/email-already-in-use') {
+              try {
+                const existingCred = await signInWithEmailAndPassword(
+                  secondaryAuth,
+                  authEmail,
+                  authPassword
+                );
+                const existingUserSnap = await getDoc(doc(db, 'users', existingCred.user.uid));
+                if (!existingUserSnap.exists()) {
+                  newUid = existingCred.user.uid;
+                } else {
+                  throw authErr;
+                }
+              } catch {
+                throw authErr;
+              }
+            } else {
+              throw authErr;
+            }
+          }
+
           const encrypted = await encryptEmailEnvelope(c.username, c.password, authEmail);
           const batch = writeBatch(db);
 
@@ -2945,7 +3046,7 @@ export async function handleFirebaseApiRequest<T>(
               `Baris ${c.rowNum} (${c.displayName}): Username "@${c.username}" sudah terdaftar di autentikasi.`
             );
           } else if (code === 'auth/weak-password') {
-            errors.push(`Baris ${c.rowNum} (${c.displayName}): Password terlalu lemah (minimal 6 karakter).`);
+            errors.push(`Baris ${c.rowNum} (${c.displayName}): Password terlalu lemah.`);
           } else {
             errors.push(
               `Baris ${c.rowNum} (${c.displayName}): ${err instanceof Error ? err.message : 'Gagal menyimpan akun.'}`
@@ -2987,9 +3088,6 @@ export async function handleFirebaseApiRequest<T>(
     }
 
     if (password) {
-      if (password.length < 6) {
-        throw new Error('Password minimal 6 karakter.');
-      }
       if (!username) {
         throw new Error('Username wajib diisi jika akun dibuat dengan password.');
       }
@@ -3001,11 +3099,12 @@ export async function handleFirebaseApiRequest<T>(
 
       const authEmail =
         email && email.includes('@') ? email : `${username}@sipalak.smkn1sambeng.local`;
+      const authPassword = await toFirebaseAuthPassword(password);
 
       let newUid = '';
       const secondaryAuth = getSecondaryAuth();
       try {
-        const cred = await createUserWithEmailAndPassword(secondaryAuth, authEmail, password);
+        const cred = await createUserWithEmailAndPassword(secondaryAuth, authEmail, authPassword);
         newUid = cred.user.uid;
       } catch (err) {
         const code = (err as { code?: string })?.code;
@@ -3018,7 +3117,7 @@ export async function handleFirebaseApiRequest<T>(
           throw new Error('Email atau username tersebut sudah terdaftar pada autentikasi.');
         }
         if (code === 'auth/weak-password') {
-          throw new Error('Password minimal 6 karakter.');
+          throw new Error('Password tidak memenuhi kebijakan keamanan server.');
         }
         throw err;
       } finally {
@@ -3079,7 +3178,7 @@ export async function handleFirebaseApiRequest<T>(
     }
 
     if (!email || !email.includes('@')) {
-      throw new Error('Isi Password (min. 6 karakter) atau Email Google yang valid.');
+      throw new Error('Isi Password atau Email Google yang valid.');
     }
 
     try {
@@ -3189,18 +3288,16 @@ export async function handleFirebaseApiRequest<T>(
       }
 
       if (newPassword && targetUid === uid) {
-        if (newPassword.length < 6) {
-          throw new Error('Password baru minimal 6 karakter.');
-        }
         const authEmail = (user.email || '').trim().toLowerCase();
         if (!authEmail) {
           throw new Error('Email akun tidak ditemukan.');
         }
+        const authNewPassword = await toFirebaseAuthPassword(newPassword);
         const hasPasswordProvider = user.providerData.some((p) => p.providerId === 'password');
         if (hasPasswordProvider) {
-          await updatePassword(user, newPassword);
+          await updatePassword(user, authNewPassword);
         } else {
-          await linkWithCredential(user, EmailAuthProvider.credential(authEmail, newPassword));
+          await linkWithCredential(user, EmailAuthProvider.credential(authEmail, authNewPassword));
         }
         const activeUsername = sanitizeUsername(
           username || String(existing.username ?? '') || authEmail.split('@')[0]

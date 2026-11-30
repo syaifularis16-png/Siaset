@@ -1,16 +1,34 @@
-import React, { useMemo, useState } from 'react';
-import { Download, Printer, X } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Check,
+  Code2,
+  Copy,
+  Download,
+  ExternalLink,
+  FileSpreadsheet,
+  Printer,
+  RefreshCw,
+  X,
+} from 'lucide-react';
+import { googleSheetApi } from '../lib/api';
+import { buildCodeGsScript, syncSnapshotToGoogleSheet } from '../lib/googleSheetSync';
 import {
   DEFAULT_BRANDING,
+  DEFAULT_GOOGLE_SHEET_SETTINGS,
   todayIsoDate,
   toLocalIsoDate,
   type AppDataSnapshot,
   type BrandingSettings,
+  type GoogleSheetSettings,
 } from '../types';
 
 interface ReportsTabProps {
   data: AppDataSnapshot;
   branding?: BrandingSettings;
+  isAdmin?: boolean;
+  sheetSettings?: GoogleSheetSettings;
+  onSheetSettingsUpdated?: (next: GoogleSheetSettings) => void;
+  onNotify?: (msg: string, type?: 'success' | 'error') => void;
 }
 
 type ReportCategory = 'assets' | 'loans' | 'schedules' | 'maintenances' | 'attendances';
@@ -43,12 +61,98 @@ function inDateRange(dateStr: string, start: string, end: string): boolean {
 export const ReportsTab: React.FC<ReportsTabProps> = ({
   data,
   branding = DEFAULT_BRANDING,
+  isAdmin = false,
+  sheetSettings = DEFAULT_GOOGLE_SHEET_SETTINGS,
+  onSheetSettingsUpdated,
+  onNotify,
 }) => {
   const today = todayIsoDate();
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [activeCategory, setActiveCategory] = useState<ReportCategory>('loans');
   const [printOpen, setPrintOpen] = useState(false);
+
+  // Google Sheet & Code.gs Sync State
+  const [sheetUrl, setSheetUrl] = useState(sheetSettings.sheetUrl);
+  const [webAppUrl, setWebAppUrl] = useState(sheetSettings.webAppUrl);
+  const [autoSync, setAutoSync] = useState(sheetSettings.autoSync);
+  const [savingSheet, setSavingSheet] = useState(false);
+  const [syncingSheet, setSyncingSheet] = useState(false);
+  const [showCodeGs, setShowCodeGs] = useState(false);
+  const [copiedCodeGs, setCopiedCodeGs] = useState(false);
+
+  useEffect(() => {
+    setSheetUrl(sheetSettings.sheetUrl);
+    setWebAppUrl(sheetSettings.webAppUrl);
+    setAutoSync(sheetSettings.autoSync);
+  }, [sheetSettings]);
+
+  const generatedCodeGs = useMemo(() => buildCodeGsScript(sheetUrl), [sheetUrl]);
+  const webAppLooksLikeSpreadsheet = /^https:\/\/docs\.google\.com\/spreadsheets\//i.test(
+    webAppUrl.trim()
+  );
+
+  const handleSaveSheetSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingSheet(true);
+    try {
+      const saved = await googleSheetApi.update({
+        sheetUrl: sheetUrl.trim(),
+        webAppUrl: webAppUrl.trim(),
+        autoSync,
+        lastSyncAt: sheetSettings.lastSyncAt,
+      });
+      onSheetSettingsUpdated?.(saved);
+      onNotify?.('Pengaturan link Google Sheet & Code.gs berhasil disimpan.');
+    } catch (err) {
+      onNotify?.(
+        err instanceof Error ? err.message : 'Gagal menyimpan pengaturan Google Sheet.',
+        'error'
+      );
+    } finally {
+      setSavingSheet(false);
+    }
+  };
+
+  const handleSyncNow = async () => {
+    const targetWebAppUrl = webAppUrl.trim();
+    if (!targetWebAppUrl) {
+      onNotify?.('Tempelkan URL Web App Code.gs (/exec) terlebih dahulu.', 'error');
+      return;
+    }
+    setSyncingSheet(true);
+    try {
+      const result = await syncSnapshotToGoogleSheet(targetWebAppUrl, data);
+      const saved = await googleSheetApi.update({
+        sheetUrl: sheetUrl.trim(),
+        webAppUrl: targetWebAppUrl,
+        autoSync,
+        lastSyncAt: result.syncedAt,
+      });
+      onSheetSettingsUpdated?.(saved);
+      onNotify?.(
+        `Semua data (${data.users.length} user, ${data.assets.length} aset, ${data.loans.length} peminjaman, ${data.schedules.length} jadwal, ${data.maintenances.length} perawatan, ${data.attendances.length} absensi) tersinkron ke Google Sheet.`
+      );
+    } catch (err) {
+      onNotify?.(
+        err instanceof Error ? err.message : 'Gagal menyinkronkan data ke Google Sheet.',
+        'error'
+      );
+    } finally {
+      setSyncingSheet(false);
+    }
+  };
+
+  const handleCopyCodeGs = async () => {
+    try {
+      await navigator.clipboard.writeText(generatedCodeGs);
+      setCopiedCodeGs(true);
+      onNotify?.('Kode Code.gs berhasil disalin.');
+      setTimeout(() => setCopiedCodeGs(false), 2500);
+    } catch {
+      onNotify?.('Gagal menyalin otomatis. Silakan blok dan salin kode secara manual.', 'error');
+    }
+  };
 
   const applyPreset = (preset: 'ALL' | 'TODAY' | 'WEEK' | 'MONTH') => {
     if (preset === 'ALL') {
@@ -422,6 +526,185 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
           </div>
         ))}
       </div>
+
+      {/* Google Sheet & Code.gs Auto-Sync Panel (Admin Only) */}
+      {isAdmin && (
+        <div className="bg-white rounded-2xl border border-emerald-200/90 p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
+                <FileSpreadsheet className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="font-bold text-slate-900 text-sm">
+                  Sinkronisasi Otomatis ke Google Sheet (Code.gs)
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Pasang link Google Sheet dan URL Web App dari Code.gs agar data Users, Inventaris,
+                  Peminjaman, Aula &amp; Multimedia, Pemeliharaan, dan Absensi masuk otomatis.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowCodeGs((v) => !v)}
+              className="px-3.5 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer self-start sm:self-auto shrink-0"
+            >
+              <Code2 className="w-4 h-4 text-emerald-700" />
+              {showCodeGs ? 'Sembunyikan Code.gs' : 'Lihat & Salin Code.gs'}
+            </button>
+          </div>
+
+          <form onSubmit={handleSaveSheetSettings} className="space-y-3">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Link Google Sheet (Opsional)
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="url"
+                    value={sheetUrl}
+                    onChange={(e) => setSheetUrl(e.target.value)}
+                    placeholder="https://docs.google.com/spreadsheets/d/..."
+                    className="flex-1 px-3 py-2 rounded-xl border border-slate-200 text-xs font-mono"
+                  />
+                  {/^https:\/\/docs\.google\.com\/spreadsheets\/.+/.test(sheetUrl.trim()) && (
+                    <a
+                      href={sheetUrl.trim()}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-3 py-2 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-semibold inline-flex items-center gap-1 shrink-0"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      Buka Sheet
+                    </a>
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  URL Web App Code.gs (untuk kirim data otomatis)
+                </label>
+                <input
+                  type="url"
+                  value={webAppUrl}
+                  onChange={(e) => setWebAppUrl(e.target.value)}
+                  placeholder="https://script.google.com/macros/s/.../exec"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-mono"
+                />
+                {webAppLooksLikeSpreadsheet && (
+                  <div className="mt-1.5 p-2 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-800 flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      Link spreadsheet tidak bisa dipakai langsung sebagai penerima data. Pasang di
+                      kolom Link Google Sheet, lalu isi kolom ini dengan URL Web App (/exec) dari
+                      Code.gs.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSheetUrl(webAppUrl.trim());
+                        setWebAppUrl('');
+                        setShowCodeGs(true);
+                      }}
+                      className="px-2 py-1 rounded-md bg-amber-100 hover:bg-amber-200 font-semibold text-amber-900 cursor-pointer"
+                    >
+                      Pindahkan ke Link Sheet
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+              <div className="space-y-1">
+                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoSync}
+                    onChange={(e) => setAutoSync(e.target.checked)}
+                    className="rounded border-slate-300"
+                  />
+                  Sinkronkan otomatis setiap ada perubahan data di aplikasi
+                </label>
+                {sheetSettings.lastSyncAt && (
+                  <div className="text-[11px] text-slate-400">
+                    Sinkronisasi terakhir:{' '}
+                    {new Date(sheetSettings.lastSyncAt).toLocaleString('id-ID')}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={savingSheet || webAppLooksLikeSpreadsheet}
+                  className="px-4 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 disabled:opacity-60 text-xs font-semibold text-slate-700 cursor-pointer"
+                >
+                  {savingSheet ? 'Menyimpan...' : 'Simpan Pengaturan'}
+                </button>
+                <button
+                  type="button"
+                  disabled={syncingSheet || !webAppUrl.trim() || webAppLooksLikeSpreadsheet}
+                  onClick={handleSyncNow}
+                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${syncingSheet ? 'animate-spin' : ''}`} />
+                  {syncingSheet ? 'Menyinkronkan...' : 'Sinkronkan Semua Data Sekarang'}
+                </button>
+              </div>
+            </div>
+          </form>
+
+          {showCodeGs && (
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-bold text-slate-800">
+                  Kode Code.gs (Otomatis membuat 6 tab: Users, Inventaris, Peminjaman,
+                  Aula_Multimedia, Pemeliharaan, Absensi)
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCopyCodeGs}
+                  className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {copiedCodeGs ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      Tersalin
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      Salin Code.gs
+                    </>
+                  )}
+                </button>
+              </div>
+              <ol className="text-xs text-slate-600 list-decimal pl-4 space-y-0.5">
+                <li>
+                  Buka Google Sheet Anda → menu <strong>Ekstensi → Apps Script</strong>.
+                </li>
+                <li>
+                  Hapus isi lama, tempel kode di bawah ini ke <strong>Code.gs</strong>, lalu simpan.
+                </li>
+                <li>
+                  Klik <strong>Deploy → New deployment → Web app</strong> (Execute as:{' '}
+                  <strong>Me</strong>, Who has access: <strong>Anyone</strong>).
+                </li>
+                <li>
+                  Salin URL Web App (<code>https://script.google.com/macros/s/.../exec</code>) ke
+                  kolom <strong>URL Web App Code.gs</strong> di atas, lalu simpan.
+                </li>
+              </ol>
+              <pre className="p-3 rounded-lg bg-slate-900 text-slate-100 text-[11px] font-mono overflow-x-auto max-h-64 overflow-y-auto">
+                {generatedCodeGs}
+              </pre>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Official Print Preview Modal */}
       {printOpen && (

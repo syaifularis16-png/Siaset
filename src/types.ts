@@ -12,6 +12,20 @@ export const DEFAULT_BRANDING: BrandingSettings = {
   logoDataUrl: '',
 };
 
+export interface GoogleSheetSettings {
+  sheetUrl: string;
+  webAppUrl: string;
+  autoSync: boolean;
+  lastSyncAt: string;
+}
+
+export const DEFAULT_GOOGLE_SHEET_SETTINGS: GoogleSheetSettings = {
+  sheetUrl: '',
+  webAppUrl: '',
+  autoSync: false,
+  lastSyncAt: '',
+};
+
 export type SystemRole = 'admin' | 'teknisi' | 'guru' | 'siswa' | 'pengguna';
 export type PersonRole = 'Guru' | 'Siswa' | 'Teknisi' | 'Staf';
 export type AssetCategory =

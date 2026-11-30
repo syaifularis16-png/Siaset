@@ -19,8 +19,12 @@ import {
   Bell,
   AlertTriangle,
 } from 'lucide-react';
-import { authApi, formatApiError } from './lib/api';
+import { authApi, formatApiError, googleSheetApi } from './lib/api';
 import { auth } from './lib/firebase';
+import {
+  computeSnapshotSyncSignature,
+  syncSnapshotToGoogleSheet,
+} from './lib/googleSheetSync';
 import { getUserScheduleConflictNotifications } from './lib/scheduleConflicts';
 import {
   getCachedBranding,
@@ -33,8 +37,10 @@ import {
 } from './lib/firebaseBackend';
 import {
   DEFAULT_BRANDING,
+  DEFAULT_GOOGLE_SHEET_SETTINGS,
   type AppDataSnapshot,
   type BrandingSettings,
+  type GoogleSheetSettings,
   type UserPrivateInfo,
   type UserProfile,
 } from './types';
@@ -130,6 +136,9 @@ export function App() {
     () => getCachedBranding() ?? DEFAULT_BRANDING
   );
   const [brandingModalOpen, setBrandingModalOpen] = useState(false);
+  const [sheetSettings, setSheetSettings] = useState<GoogleSheetSettings>(
+    DEFAULT_GOOGLE_SHEET_SETTINGS
+  );
   const [activeTab, setActiveTab] = useState<TabKey>('overview');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
@@ -138,6 +147,7 @@ export function App() {
   const liveSnapshotActiveRef = useRef(false);
   const notifiedConflictKeysRef = useRef<Set<string>>(new Set());
   const notifContainerRef = useRef<HTMLDivElement | null>(null);
+  const lastSheetSyncSigRef = useRef<string>('');
   profileUidRef.current = profile?.uid ?? null;
 
   useEffect(() => {
@@ -294,6 +304,62 @@ export function App() {
     }, 350);
     return () => clearTimeout(timer);
   }, [profileUid, data]);
+
+  // Load admin Google Sheet sync settings
+  useEffect(() => {
+    if (!profileUid || !isAdmin) {
+      setSheetSettings(DEFAULT_GOOGLE_SHEET_SETTINGS);
+      lastSheetSyncSigRef.current = '';
+      return;
+    }
+    let active = true;
+    googleSheetApi
+      .get()
+      .then((loaded) => {
+        if (active) setSheetSettings(loaded);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [profileUid, isAdmin]);
+
+  // Auto-sync all snapshot data to Google Sheet Code.gs Web App when enabled by Admin
+  useEffect(() => {
+    if (!profileUid || !isAdmin || !sheetSettings.autoSync || !sheetSettings.webAppUrl) return;
+    const totalRecords =
+      data.users.length +
+      data.assets.length +
+      data.loans.length +
+      data.schedules.length +
+      data.maintenances.length +
+      data.attendances.length;
+    if (totalRecords === 0) return;
+
+    const sig = computeSnapshotSyncSignature(data);
+    if (sig === lastSheetSyncSigRef.current) return;
+
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const res = await syncSnapshotToGoogleSheet(sheetSettings.webAppUrl, data);
+        if (cancelled) return;
+        lastSheetSyncSigRef.current = sig;
+        const saved = await googleSheetApi.update({
+          ...sheetSettings,
+          lastSyncAt: res.syncedAt,
+        });
+        if (!cancelled) setSheetSettings(saved);
+      } catch {
+        // Silent in background auto-sync; manual sync shows full error details
+      }
+    }, 3000);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [profileUid, isAdmin, sheetSettings, data]);
 
   const refreshSnapshot = useCallback(async () => {
     if (!profileUid || liveSnapshotActiveRef.current) return;
@@ -875,7 +941,19 @@ export function App() {
                 onNotify={notify}
               />
             )}
-            {effectiveTab === 'reports' && <ReportsTab data={data} branding={branding} />}
+            {effectiveTab === 'reports' && (
+              <ReportsTab
+                data={data}
+                branding={branding}
+                isAdmin={isAdmin}
+                sheetSettings={sheetSettings}
+                onSheetSettingsUpdated={(next) => {
+                  lastSheetSyncSigRef.current = computeSnapshotSyncSignature(data);
+                  setSheetSettings(next);
+                }}
+                onNotify={notify}
+              />
+            )}
             {effectiveTab === 'profile' && (
               <ProfileTab
                 profile={profile}

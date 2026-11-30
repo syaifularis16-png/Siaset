@@ -39,9 +39,9 @@ interface ParsedImportUser {
 }
 
 const EXCEL_TEMPLATE_ROWS: string[][] = [
-  ['nama', 'nisn', 'nis', 'tempat_lahir', 'tanggal_lahir', 'username', 'password'],
-  ['Ahmad Fauzi', '0081234567', '2024001', 'Lamongan', '2008-05-14', 'ahmad.fauzi', 'siswa123'],
-  ['Siti Aisyah', '0087654321', '2024002', 'Lamongan', '2008-09-21', 'siti.aisyah', 'siswa123'],
+  ['nama', 'kelas', 'nisn', 'nis', 'tempat_lahir', 'tanggal_lahir', 'username', 'password'],
+  ['Ahmad Fauzi', 'X AKL 1', '0081234567', '2024001', 'Lamongan', '2008-05-14', 'ahmad.fauzi', 'siswa123'],
+  ['Siti Aisyah', 'XI TKJ 2', '0087654321', '2024002', 'Lamongan', '2008-09-21', 'siti.aisyah', 'siswa123'],
 ];
 
 const DEFAULT_IMPORT_SAMPLE = EXCEL_TEMPLATE_ROWS.map((row) => row.join('\t')).join('\n');
@@ -98,38 +98,72 @@ function parseImportUsers(text: string, existingUsernames: Set<string>): ParsedI
   if (lines.length === 0) return [];
 
   const delimiter = detectDelimiter(lines);
-  const firstCols = splitDelimitedLine(lines[0], delimiter).map((c) =>
-    c.toLowerCase().replace(/[^a-z0-9]/g, '')
-  );
+  const headerKeywords = new Set([
+    'nama',
+    'namalengkap',
+    'namasiswa',
+    'name',
+    'displayname',
+    'kelas',
+    'kelasberapa',
+    'unit',
+    'nisn',
+    'nis',
+    'username',
+    'namapengguna',
+    'password',
+    'katasandi',
+  ]);
 
-  const looksLikeHeader =
-    firstCols.some((c) =>
-      ['nama', 'namalengkap', 'name', 'displayname', 'nisn', 'username', 'password'].includes(c)
-    ) && firstCols.length >= 2;
+  let headerLineIdx = -1;
+  let headerCols: string[] = [];
+  for (let h = 0; h < Math.min(5, lines.length); h++) {
+    const normalized = splitDelimitedLine(lines[h], delimiter).map((c) =>
+      c.toLowerCase().replace(/[^a-z0-9]/g, '')
+    );
+    const matchCount = normalized.filter((c) => headerKeywords.has(c)).length;
+    if (normalized.length >= 2 && matchCount >= 2) {
+      headerLineIdx = h;
+      headerCols = normalized;
+      break;
+    }
+  }
+  const looksLikeHeader = headerLineIdx !== -1;
 
   const colIndex = {
     displayName: 0,
-    nisn: 1,
-    nis: 2,
-    birthPlace: 3,
-    birthDate: 4,
-    username: 5,
-    password: 6,
-    unit: -1,
+    unit: 1,
+    nisn: 2,
+    nis: 3,
+    birthPlace: 4,
+    birthDate: 5,
+    username: 6,
+    password: 7,
     role: -1,
   };
 
   if (looksLikeHeader) {
-    const findIdx = (candidates: string[]) =>
-      firstCols.findIndex((c) => candidates.some((cand) => c === cand || c.includes(cand)));
-    const idxName = findIdx(['namalengkap', 'displayname', 'nama', 'name']);
+    const findIdx = (candidates: string[], exclude: string[] = []) => {
+      const isExcluded = (c: string) => exclude.some((ex) => c === ex || c.includes(ex));
+      const exactIdx = headerCols.findIndex(
+        (c) => !isExcluded(c) && candidates.some((cand) => c === cand)
+      );
+      if (exactIdx !== -1) return exactIdx;
+      return headerCols.findIndex(
+        (c) => !isExcluded(c) && candidates.some((cand) => c.includes(cand))
+      );
+    };
+    const idxName = findIdx(
+      ['namalengkap', 'displayname', 'namasiswa', 'nama', 'name'],
+      ['namapengguna', 'username']
+    );
     const idxNisn = findIdx(['nisn']);
-    const idxNis = firstCols.findIndex((c) => c === 'nis' || c === 'nip');
+    const idxNis = headerCols.findIndex((c) => c === 'nis' || c === 'nip');
     const idxBirthPlace = findIdx(['tempatlahir', 'tmplahir', 'birthplace', 'tempat']);
     const idxBirthDate = findIdx(['tanggallahir', 'tgllahir', 'birthdate', 'tanggal', 'tgl']);
     const idxUsername = findIdx(['username', 'namapengguna', 'user']);
     const idxPassword = findIdx(['password', 'katasandi', 'sandi', 'pass']);
-    const idxUnit = findIdx(['kelas', 'unit']);
+    const idxUnit = findIdx(['kelasberapa', 'kelas', 'rombel', 'jurusan', 'unit']);
     const idxRole = findIdx(['peran', 'role']);
 
     if (idxName !== -1) colIndex.displayName = idxName;
@@ -143,21 +177,29 @@ function parseImportUsers(text: string, existingUsernames: Set<string>): ParsedI
     colIndex.role = idxRole;
   }
 
-  const dataLines = looksLikeHeader ? lines.slice(1) : lines;
+  const dataLines = looksLikeHeader ? lines.slice(headerLineIdx + 1) : lines;
   const seenBatchUsernames = new Set<string>();
 
   return dataLines.map((line, i) => {
     const cols = splitDelimitedLine(line, delimiter);
     const getCol = (idx: number) => (idx >= 0 && idx < cols.length ? cols[idx].trim() : '');
 
-    const displayName = getCol(colIndex.displayName).slice(0, 80);
-    const nisn = getCol(colIndex.nisn).slice(0, 30);
-    const nis = getCol(colIndex.nis).slice(0, 30);
-    const birthPlace = getCol(colIndex.birthPlace).slice(0, 60);
-    const birthDate = getCol(colIndex.birthDate).slice(0, 20);
-    const username = sanitizeUsernameClient(getCol(colIndex.username));
-    const password = getCol(colIndex.password);
-    const unit = colIndex.unit >= 0 ? getCol(colIndex.unit).slice(0, 60) : '';
+    // Support both 8-col (with kelas) and 7-col (without kelas) headerless pasted rows
+    const useLegacy7ColOrder = !looksLikeHeader && cols.length <= 7;
+    const displayName = getCol(useLegacy7ColOrder ? 0 : colIndex.displayName).slice(0, 80);
+    const unit = useLegacy7ColOrder
+      ? ''
+      : colIndex.unit >= 0
+        ? getCol(colIndex.unit).slice(0, 60)
+        : '';
+    const nisn = getCol(useLegacy7ColOrder ? 1 : colIndex.nisn).slice(0, 30);
+    const nis = getCol(useLegacy7ColOrder ? 2 : colIndex.nis).slice(0, 30);
+    const birthPlace = getCol(useLegacy7ColOrder ? 3 : colIndex.birthPlace).slice(0, 60);
+    const birthDate = getCol(useLegacy7ColOrder ? 4 : colIndex.birthDate).slice(0, 20);
+    const username = sanitizeUsernameClient(
+      getCol(useLegacy7ColOrder ? 5 : colIndex.username)
+    );
+    const password = getCol(useLegacy7ColOrder ? 6 : colIndex.password);
     const role = colIndex.role >= 0 ? getCol(colIndex.role).toLowerCase() : '';
 
     let error: string | null = null;
@@ -165,8 +207,8 @@ function parseImportUsers(text: string, existingUsernames: Set<string>): ParsedI
       error = 'Nama wajib diisi';
     } else if (!username) {
       error = 'Username tidak valid/kosong';
-    } else if (password.length < 6) {
-      error = 'Password min. 6 karakter';
+    } else if (!password) {
+      error = 'Password wajib diisi';
     } else if (seenBatchUsernames.has(username)) {
       error = 'Username duplikat di file';
     } else if (existingUsernames.has(username)) {
@@ -190,6 +232,35 @@ function parseImportUsers(text: string, existingUsernames: Set<string>): ParsedI
       error,
     };
   });
+}
+
+function cleanTsvCell(val: string): string {
+  return val.replace(/[\t\r\n]+/g, ' ').trim();
+}
+
+function serializeImportRowsToTsv(rows: ParsedImportUser[]): string {
+  const hasRole = rows.some((r) => Boolean(r.role));
+  const header = hasRole
+    ? [...EXCEL_TEMPLATE_ROWS[0], 'peran']
+    : [...EXCEL_TEMPLATE_ROWS[0]];
+  const lines = [header.join('\t')];
+  for (const r of rows) {
+    const cols = [
+      cleanTsvCell(r.displayName),
+      cleanTsvCell(r.unit || ''),
+      cleanTsvCell(r.nisn),
+      cleanTsvCell(r.nis),
+      cleanTsvCell(r.birthPlace),
+      cleanTsvCell(r.birthDate),
+      cleanTsvCell(r.username),
+      cleanTsvCell(r.password),
+    ];
+    if (hasRole) {
+      cols.push(cleanTsvCell(r.role || ''));
+    }
+    lines.push(cols.join('\t'));
+  }
+  return lines.join('\n');
 }
 
 export const UsersTab: React.FC<UsersTabProps> = ({
@@ -226,6 +297,9 @@ export const UsersTab: React.FC<UsersTabProps> = ({
   const [importUnit, setImportUnit] = useState('');
   const [importActive, setImportActive] = useState(true);
   const [importing, setImporting] = useState(false);
+  const [importProgress, setImportProgress] = useState<string | null>(null);
+  const [showOnlyImportErrors, setShowOnlyImportErrors] = useState(false);
+  const [editingImportRow, setEditingImportRow] = useState<ParsedImportUser | null>(null);
   const [importResult, setImportResult] = useState<{
     importedCount: number;
     skippedCount: number;
@@ -249,6 +323,18 @@ export const UsersTab: React.FC<UsersTabProps> = ({
     () => parsedImportRows.filter((row) => !row.error),
     [parsedImportRows]
   );
+
+  const invalidImportRows = useMemo(
+    () => parsedImportRows.filter((row) => Boolean(row.error)),
+    [parsedImportRows]
+  );
+
+  const displayedImportRows = useMemo(() => {
+    if (showOnlyImportErrors && invalidImportRows.length > 0) {
+      return invalidImportRows;
+    }
+    return parsedImportRows.slice(0, 200);
+  }, [showOnlyImportErrors, invalidImportRows, parsedImportRows]);
 
   const openCreate = () => {
     setEditingKind(null);
@@ -274,6 +360,15 @@ export const UsersTab: React.FC<UsersTabProps> = ({
   const openImportFromAddMenu = () => {
     setModalOpen(false);
     setImportResult(null);
+    setImportProgress(null);
+    setShowOnlyImportErrors(false);
+    setEditingImportRow(null);
+    if (
+      importText === DEFAULT_IMPORT_SAMPLE &&
+      (existingUsernames.has('ahmad.fauzi') || existingUsernames.has('siti.aisyah'))
+    ) {
+      setImportText('');
+    }
     setImportOpen(true);
   };
 
@@ -430,10 +525,14 @@ export const UsersTab: React.FC<UsersTabProps> = ({
         }
         setImportText(tsvLines.join('\n'));
         setImportResult(null);
+        setEditingImportRow(null);
+        setShowOnlyImportErrors(false);
       } else {
         const text = await file.text();
         setImportText(text);
         setImportResult(null);
+        setEditingImportRow(null);
+        setShowOnlyImportErrors(false);
       }
     } catch {
       onNotify('Gagal membaca file. Pastikan format Excel (.xlsx/.xls) atau CSV valid.', 'error');
@@ -446,6 +545,7 @@ export const UsersTab: React.FC<UsersTabProps> = ({
     const worksheet = XLSX.utils.aoa_to_sheet(EXCEL_TEMPLATE_ROWS);
     worksheet['!cols'] = [
       { wch: 24 },
+      { wch: 14 },
       { wch: 15 },
       { wch: 13 },
       { wch: 18 },
@@ -471,68 +571,150 @@ export const UsersTab: React.FC<UsersTabProps> = ({
     XLSX.writeFile(workbook, 'template_import_user.xlsx');
   };
 
+  const startEditImportRow = (row: ParsedImportUser) => {
+    setEditingImportRow({ ...row });
+  };
+
+  const saveEditImportRow = () => {
+    if (!editingImportRow) return;
+    const updatedRows = parsedImportRows.map((row) =>
+      row.rowNum === editingImportRow.rowNum ? editingImportRow : row
+    );
+    setImportText(serializeImportRowsToTsv(updatedRows));
+    setEditingImportRow(null);
+    setImportResult(null);
+  };
+
   const handleBulkImport = async (e: React.FormEvent) => {
     e.preventDefault();
     if (validImportRows.length === 0) {
-      onNotify('Tidak ada baris user valid yang siap diimpor.', 'error');
-      return;
-    }
-    if (validImportRows.length > 100) {
-      onNotify('Maksimal 100 user valid per sekali impor.', 'error');
+      if (invalidImportRows.length > 0) {
+        setShowOnlyImportErrors(true);
+        setEditingImportRow({ ...invalidImportRows[0] });
+        const namesPreview = invalidImportRows
+          .slice(0, 4)
+          .map((r) => r.displayName || `Baris ${r.rowNum}`)
+          .join(', ');
+        const suffix =
+          invalidImportRows.length > 4 ? ` (+${invalidImportRows.length - 4} lainnya)` : '';
+        onNotify(
+          `Perbaiki data yang bermasalah terlebih dahulu: ${namesPreview}${suffix}.`,
+          'error'
+        );
+      } else {
+        onNotify('Belum ada baris data user yang siap diimpor.', 'error');
+      }
       return;
     }
 
     setImporting(true);
+    setImportProgress(null);
     setImportResult(null);
+
+    const BATCH_SIZE = 50;
+    const totalBatches = Math.ceil(validImportRows.length / BATCH_SIZE);
+    let totalImported = 0;
+    let totalSkipped = 0;
+    const aggregatedErrors: string[] = [];
+    const failedValidRowNums = new Set<number>();
+
     try {
-      const res = await apiFetch<{
-        ok: boolean;
-        importedCount: number;
-        skippedCount: number;
-        errors: string[];
-      }>('/api/users/import', {
-        method: 'POST',
-        body: JSON.stringify({
-          defaultRole: importRole,
-          defaultUnit: importUnit,
-          active: importActive,
-          items: validImportRows.map((row) => ({
-            displayName: row.displayName,
-            nisn: row.nisn,
-            nis: row.nis,
-            birthPlace: row.birthPlace,
-            birthDate: row.birthDate,
-            username: row.username,
-            password: row.password,
-            unit: row.unit,
-            role: row.role,
-          })),
-        }),
-      });
+      for (let b = 0; b < totalBatches; b++) {
+        const start = b * BATCH_SIZE;
+        const batchRows = validImportRows.slice(start, start + BATCH_SIZE);
+        setImportProgress(
+          totalBatches > 1
+            ? `Mengimpor batch ${b + 1}/${totalBatches} (${start + batchRows.length}/${validImportRows.length})...`
+            : `Mengimpor ${validImportRows.length} user...`
+        );
+
+        const res = await apiFetch<{
+          ok: boolean;
+          importedCount: number;
+          skippedCount: number;
+          errors: string[];
+        }>('/api/users/import', {
+          method: 'POST',
+          body: JSON.stringify({
+            defaultRole: importRole,
+            defaultUnit: importUnit,
+            active: importActive,
+            items: batchRows.map((row) => ({
+              displayName: row.displayName,
+              nisn: row.nisn,
+              nis: row.nis,
+              birthPlace: row.birthPlace,
+              birthDate: row.birthDate,
+              username: row.username,
+              password: row.password,
+              unit: row.unit,
+              role: row.role,
+            })),
+          }),
+        });
+
+        totalImported += res.importedCount || 0;
+        totalSkipped += res.skippedCount || 0;
+        for (const msg of res.errors || []) {
+          const match = /^Baris\s+(\d+)\b/.exec(msg);
+          if (match) {
+            const localIdx = Number(match[1]) - 1;
+            const origRow = batchRows[localIdx];
+            if (origRow) {
+              failedValidRowNums.add(origRow.rowNum);
+              aggregatedErrors.push(msg.replace(/^Baris\s+\d+/, `Baris ${origRow.rowNum}`));
+              continue;
+            }
+          }
+          aggregatedErrors.push(msg);
+        }
+      }
 
       setImportResult({
-        importedCount: res.importedCount,
-        skippedCount: res.skippedCount,
-        errors: res.errors || [],
+        importedCount: totalImported,
+        skippedCount: totalSkipped,
+        errors: aggregatedErrors,
       });
 
-      if (res.importedCount > 0) {
+      if (totalImported > 0) {
         await onRefresh();
-        onNotify(
-          res.errors?.length
-            ? `${res.importedCount} user berhasil diimpor, ${res.errors.length} baris dilewati.`
-            : `${res.importedCount} user berhasil diimpor dan siap login.`
+        const failedServerRows = validImportRows.filter((r) => failedValidRowNums.has(r.rowNum));
+        const remainingRows = [...invalidImportRows, ...failedServerRows].sort(
+          (a, b) => a.rowNum - b.rowNum
         );
-        if (!res.errors || res.errors.length === 0) {
+
+        if (remainingRows.length === 0 && aggregatedErrors.length === 0) {
+          onNotify(`${totalImported} user berhasil diimpor dan tersimpan permanen.`);
+          setImportText('');
           setImportOpen(false);
+        } else {
+          if (remainingRows.length > 0) {
+            setImportText(serializeImportRowsToTsv(remainingRows));
+            setEditingImportRow(null);
+          }
+          const remainingNames = remainingRows
+            .slice(0, 4)
+            .map((r) => r.displayName || `Baris ${r.rowNum}`)
+            .join(', ');
+          const extraCount =
+            remainingRows.length > 4 ? ` (+${remainingRows.length - 4} lainnya)` : '';
+          onNotify(
+            remainingRows.length > 0
+              ? `${totalImported} user berhasil diimpor. Perlu diperbaiki: ${remainingNames}${extraCount}.`
+              : `${totalImported} user berhasil diimpor, ${aggregatedErrors.length} baris dilewati.`
+          );
         }
       } else {
-        onNotify(res.errors?.[0] || 'Semua baris impor gagal atau sudah terdaftar.', 'error');
+        onNotify(
+          aggregatedErrors[0] || 'Semua baris impor gagal atau sudah terdaftar.',
+          'error'
+        );
       }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Gagal mengimpor user.', 'error');
     } finally {
       setImporting(false);
+      setImportProgress(null);
     }
   };
 
@@ -810,12 +992,11 @@ export const UsersTab: React.FC<UsersTabProps> = ({
                     <label className="block text-xs font-medium text-slate-700 mb-1">
                       {isEditingOwnUser
                         ? 'Password Baru (Opsional)'
-                        : 'Password (Min. 6 karakter)'}
+                        : 'Password (Opsional)'}
                     </label>
                     <div className="relative">
                       <input
                         type={showPassword ? 'text' : 'password'}
-                        minLength={6}
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
                         placeholder={
@@ -1003,7 +1184,8 @@ export const UsersTab: React.FC<UsersTabProps> = ({
                 <div>
                   <h3 className="font-bold text-slate-900">Import Data User Massal</h3>
                   <p className="text-xs text-slate-500">
-                    Format kolom: Nama, NISN, NIS, Tempat Lahir, Tanggal Lahir, Username, Password
+                    Format kolom: Nama, Kelas, NISN, NIS, Tempat Lahir, Tanggal Lahir, Username,
+                    Password
                   </p>
                 </div>
               </div>
@@ -1098,26 +1280,253 @@ export const UsersTab: React.FC<UsersTabProps> = ({
                   onChange={(e) => {
                     setImportText(e.target.value);
                     setImportResult(null);
+                    setEditingImportRow(null);
                   }}
-                  placeholder="nama	nisn	nis	tempat_lahir	tanggal_lahir	username	password"
+                  placeholder="nama	kelas	nisn	nis	tempat_lahir	tanggal_lahir	username	password"
                   className="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-xs font-mono"
                 />
                 <p className="text-[11px] text-slate-400 mt-1">
                   Mendukung unggah file Excel (.xlsx / .xls), file CSV, maupun salin-tempel langsung
-                  dari baris Excel/Spreadsheet. Maksimal 100 user per proses.
+                  dari baris Excel/Spreadsheet. Otomatis diproses bertahap (50 user per batch) jika
+                  jumlah data besar.
                 </p>
               </div>
 
+              {invalidImportRows.length > 0 && (
+                <div className="rounded-xl border border-rose-200 bg-rose-50/80 p-3.5 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-rose-800">
+                      <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+                      <span>
+                        Nama yang Perlu Diperbaiki ({invalidImportRows.length} baris)
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowOnlyImportErrors((v) => !v)}
+                      className="px-2.5 py-1 rounded-lg bg-white border border-rose-200 text-[11px] font-semibold text-rose-700 hover:bg-rose-100/70 cursor-pointer"
+                    >
+                      {showOnlyImportErrors
+                        ? 'Tampilkan Semua Baris'
+                        : 'Filter Hanya yang Bermasalah'}
+                    </button>
+                  </div>
+                  <div className="max-h-32 overflow-y-auto divide-y divide-rose-100 rounded-lg bg-white/90 border border-rose-100">
+                    {invalidImportRows.map((row) => (
+                      <div
+                        key={`err-${row.rowNum}-${row.username}-${row.displayName}`}
+                        className="px-3 py-1.5 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <span className="inline-block font-mono text-[11px] text-rose-500 mr-1.5">
+                            #{row.rowNum}
+                          </span>
+                          <span className="font-semibold text-slate-900">
+                            {row.displayName || '(Nama belum diisi)'}
+                          </span>
+                          {row.unit ? (
+                            <span className="text-slate-500 ml-1">· {row.unit}</span>
+                          ) : null}
+                          {row.username ? (
+                            <span className="font-mono text-[11px] text-slate-500 ml-1.5">
+                              (@{row.username})
+                            </span>
+                          ) : null}
+                          <span className="text-rose-700 font-medium ml-1.5">— {row.error}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => startEditImportRow(row)}
+                          className="shrink-0 px-2.5 py-1 rounded-md bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Pencil className="w-3 h-3" />
+                          Perbaiki
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {editingImportRow && (
+                <div
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      saveEditImportRow();
+                    }
+                  }}
+                  className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-3.5 space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-bold text-indigo-900">
+                      Perbaiki Data Baris #{editingImportRow.rowNum} —{' '}
+                      {editingImportRow.displayName || '(Nama belum diisi)'}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setEditingImportRow(null)}
+                      className="text-xs text-slate-500 hover:text-slate-700 cursor-pointer"
+                    >
+                      Batal
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-0.5">
+                        Nama *
+                      </label>
+                      <input
+                        type="text"
+                        value={editingImportRow.displayName}
+                        onChange={(e) =>
+                          setEditingImportRow({ ...editingImportRow, displayName: e.target.value })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-0.5">
+                        Kelas
+                      </label>
+                      <input
+                        type="text"
+                        value={editingImportRow.unit || ''}
+                        onChange={(e) =>
+                          setEditingImportRow({ ...editingImportRow, unit: e.target.value })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-0.5">
+                        Username *
+                      </label>
+                      <input
+                        type="text"
+                        value={editingImportRow.username}
+                        onChange={(e) =>
+                          setEditingImportRow({ ...editingImportRow, username: e.target.value })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-0.5">
+                        Password *
+                      </label>
+                      <input
+                        type="text"
+                        value={editingImportRow.password}
+                        onChange={(e) =>
+                          setEditingImportRow({ ...editingImportRow, password: e.target.value })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-0.5">
+                        NISN
+                      </label>
+                      <input
+                        type="text"
+                        value={editingImportRow.nisn}
+                        onChange={(e) =>
+                          setEditingImportRow({ ...editingImportRow, nisn: e.target.value })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-0.5">
+                        NIS
+                      </label>
+                      <input
+                        type="text"
+                        value={editingImportRow.nis}
+                        onChange={(e) =>
+                          setEditingImportRow({ ...editingImportRow, nis: e.target.value })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-0.5">
+                        Tempat Lahir
+                      </label>
+                      <input
+                        type="text"
+                        value={editingImportRow.birthPlace}
+                        onChange={(e) =>
+                          setEditingImportRow({ ...editingImportRow, birthPlace: e.target.value })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-0.5">
+                        Tanggal Lahir
+                      </label>
+                      <input
+                        type="text"
+                        value={editingImportRow.birthDate}
+                        onChange={(e) =>
+                          setEditingImportRow({ ...editingImportRow, birthDate: e.target.value })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setEditingImportRow(null)}
+                      className="px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:bg-white cursor-pointer"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="button"
+                      onClick={saveEditImportRow}
+                      className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer"
+                    >
+                      Simpan Perubahan
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="border border-slate-200 rounded-xl overflow-hidden">
-                <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs font-semibold text-slate-700">
+                <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-slate-700">
                   <span>
                     Pratinjau Data ({parsedImportRows.length} baris · {validImportRows.length} siap
                     impor)
                   </span>
-                  {parsedImportRows.length > validImportRows.length && (
-                    <span className="text-rose-600">
-                      {parsedImportRows.length - validImportRows.length} baris perlu diperbaiki
-                    </span>
+                  {invalidImportRows.length > 0 && (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowOnlyImportErrors(false)}
+                        className={`px-2 py-0.5 rounded-md text-[11px] cursor-pointer ${
+                          !showOnlyImportErrors
+                            ? 'bg-slate-200 text-slate-800'
+                            : 'text-slate-500 hover:bg-slate-100'
+                        }`}
+                      >
+                        Semua ({parsedImportRows.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowOnlyImportErrors(true)}
+                        className={`px-2 py-0.5 rounded-md text-[11px] cursor-pointer ${
+                          showOnlyImportErrors
+                            ? 'bg-rose-600 text-white'
+                            : 'bg-rose-50 text-rose-600 hover:bg-rose-100'
+                        }`}
+                      >
+                        Perlu Diperbaiki ({invalidImportRows.length})
+                      </button>
+                    </div>
                   )}
                 </div>
                 <div className="max-h-56 overflow-auto">
@@ -1126,30 +1535,39 @@ export const UsersTab: React.FC<UsersTabProps> = ({
                       <tr>
                         <th className="px-3 py-2">#</th>
                         <th className="px-3 py-2">Nama</th>
+                        <th className="px-3 py-2">Kelas</th>
                         <th className="px-3 py-2">NISN</th>
                         <th className="px-3 py-2">NIS</th>
                         <th className="px-3 py-2">Tempat, Tgl Lahir</th>
                         <th className="px-3 py-2">Username</th>
                         <th className="px-3 py-2">Password</th>
                         <th className="px-3 py-2">Status</th>
+                        <th className="px-3 py-2 text-right">Aksi</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {parsedImportRows.length === 0 ? (
+                      {displayedImportRows.length === 0 ? (
                         <tr>
-                          <td colSpan={8} className="px-3 py-6 text-center text-slate-400">
+                          <td colSpan={10} className="px-3 py-6 text-center text-slate-400">
                             Belum ada baris data terdeteksi.
                           </td>
                         </tr>
                       ) : (
-                        parsedImportRows.slice(0, 100).map((row) => (
+                        displayedImportRows.map((row) => (
                           <tr
                             key={`${row.rowNum}-${row.username}-${row.displayName}`}
                             className={row.error ? 'bg-rose-50/40' : ''}
                           >
                             <td className="px-3 py-1.5 text-slate-400 font-mono">{row.rowNum}</td>
-                            <td className="px-3 py-1.5 font-medium text-slate-900">
-                              {row.displayName || '—'}
+                            <td
+                              className={`px-3 py-1.5 font-medium ${
+                                row.displayName ? 'text-slate-900' : 'text-rose-600 italic'
+                              }`}
+                            >
+                              {row.displayName || '(Nama belum diisi)'}
+                            </td>
+                            <td className="px-3 py-1.5 text-slate-700">
+                              {row.unit || importUnit || '—'}
                             </td>
                             <td className="px-3 py-1.5 font-mono text-slate-600">
                               {row.nisn || '—'}
@@ -1178,6 +1596,20 @@ export const UsersTab: React.FC<UsersTabProps> = ({
                                   Siap
                                 </span>
                               )}
+                            </td>
+                            <td className="px-3 py-1.5 text-right">
+                              <button
+                                type="button"
+                                onClick={() => startEditImportRow(row)}
+                                title={row.error ? 'Perbaiki baris ini' : 'Edit baris ini'}
+                                className={`p-1 rounded-md cursor-pointer ${
+                                  row.error
+                                    ? 'text-rose-600 hover:bg-rose-100'
+                                    : 'text-slate-400 hover:text-indigo-600 hover:bg-indigo-50'
+                                }`}
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
                             </td>
                           </tr>
                         ))
@@ -1219,11 +1651,15 @@ export const UsersTab: React.FC<UsersTabProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={importing || validImportRows.length === 0 || validImportRows.length > 100}
+                  disabled={importing || parsedImportRows.length === 0}
                   className="px-4 py-2 rounded-xl text-sm font-semibold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <Upload className="w-4 h-4" />
-                  {importing ? 'Mengimpor User...' : `Import ${validImportRows.length} User`}
+                  {importing
+                    ? importProgress || 'Mengimpor User...'
+                    : validImportRows.length > 0
+                      ? `Import & Simpan (${validImportRows.length} User)`
+                      : `Periksa & Simpan (${parsedImportRows.length} Baris)`}
                 </button>
               </div>
             </form>

@@ -175,10 +175,9 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
           </label>
           <input
             type="password"
-            minLength={6}
             value={newPassword}
             onChange={(e) => setNewPassword(e.target.value)}
-            placeholder="Isi min. 6 karakter untuk mengatur / mengubah kata sandi masuk"
+            placeholder="Isi untuk mengatur / mengubah kata sandi masuk"
             className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
           />
           <p className="text-[11px] text-slate-400 mt-1">
