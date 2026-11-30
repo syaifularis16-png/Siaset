@@ -61,6 +61,9 @@ import {
   type Maintenance,
   type MaintenanceStatus,
   type PersonRole,
+  type RestoreBackupMode,
+  type RestoreBackupResult,
+  type DatabaseBackupPayload,
   type ScheduleStatus,
   type ScheduleVenue,
   type SystemRole,
@@ -3385,4 +3388,650 @@ export async function handleFirebaseApiRequest<T>(
   }
 
   throw new Error(`Operasi tidak dikenali: ${m} ${path}`);
+}
+
+function sanitizeRestoreDocId(raw: unknown, fallbackPrefix: string, idx: number): string {
+  const cleaned =
+    typeof raw === 'string'
+      ? raw
+          .trim()
+          .replace(/[^a-zA-Z0-9_-]/g, '_')
+          .slice(0, 120)
+      : '';
+  return cleaned || `${fallbackPrefix}_${Date.now()}_${idx + 1}`;
+}
+
+export async function restoreDatabaseBackup(
+  payload: DatabaseBackupPayload,
+  mode: RestoreBackupMode = 'merge',
+  onProgress?: (msg: string) => void
+): Promise<RestoreBackupResult> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('Anda harus login terlebih dahulu untuk melakukan restore database.');
+  }
+  const adminUid = currentUser.uid;
+  const adminSnap = await getDoc(doc(db, 'admins', adminUid));
+  if (!adminSnap.exists()) {
+    throw new Error('Hanya Administrator Lab yang dapat melakukan restore database.');
+  }
+
+  const result: RestoreBackupResult = {
+    users: 0,
+    assets: 0,
+    loans: 0,
+    schedules: 0,
+    maintenances: 0,
+    attendances: 0,
+    settingsUpdated: false,
+    deleted: 0,
+    skipped: 0,
+    errors: [],
+  };
+
+  const recordError = (msg: string) => {
+    result.skipped += 1;
+    if (result.errors.length < 15) {
+      result.errors.push(msg);
+    }
+  };
+
+  const { data } = payload;
+
+  // 1. Optional Settings Restore (Branding & Google Sheet)
+  try {
+    if (payload.branding?.appName && payload.branding?.schoolName) {
+      await saveFirestoreBranding({
+        appName: payload.branding.appName,
+        appSubtitle: payload.branding.appSubtitle || DEFAULT_BRANDING.appSubtitle,
+        schoolName: payload.branding.schoolName,
+        logoDataUrl: payload.branding.logoDataUrl || '',
+      });
+      result.settingsUpdated = true;
+    }
+    if (payload.googleSheetSettings) {
+      await saveGoogleSheetSettings({
+        sheetUrl:
+          payload.googleSheetSettings.sheetUrl || DEFAULT_GOOGLE_SHEET_SETTINGS.sheetUrl,
+        webAppUrl: payload.googleSheetSettings.webAppUrl || '',
+        autoSync: Boolean(payload.googleSheetSettings.autoSync),
+        lastSyncAt: payload.googleSheetSettings.lastSyncAt || '',
+      });
+      result.settingsUpdated = true;
+    }
+  } catch (err) {
+    result.errors.push(
+      `Pengaturan sebagian dilewati: ${err instanceof Error ? err.message : 'Gagal menyimpan pengaturan.'}`
+    );
+  }
+
+  // 2. If mode === 'replace', clean up non-backup operational docs first (dependency order)
+  const restoredUserIds = new Set<string>();
+  const restoredAssetIds = new Set<string>();
+  const restoredLoanIds = new Set<string>();
+  const restoredScheduleIds = new Set<string>();
+  const restoredMaintIds = new Set<string>();
+  const restoredAttIds = new Set<string>();
+
+  if (mode === 'replace') {
+    onProgress?.('Membersihkan data tambahan sebelum memulihkan backup penuh...');
+    const incomingAssetIds = new Set(
+      data.assets.map((a, i) => sanitizeRestoreDocId(a.id, 'asset', i))
+    );
+    const incomingLoanIds = new Set(
+      data.loans.map((l, i) => sanitizeRestoreDocId(l.id, 'loan', i))
+    );
+    const incomingScheduleIds = new Set(
+      data.schedules.map((s, i) => sanitizeRestoreDocId(s.id, 'sched', i))
+    );
+    const incomingMaintIds = new Set(
+      data.maintenances.map((m, i) => sanitizeRestoreDocId(m.id, 'maint', i))
+    );
+    const incomingAttIds = new Set(
+      data.attendances.map((a, i) => sanitizeRestoreDocId(a.id, 'att', i))
+    );
+
+    const [locksSnap, loansSnap, schedulesSnap, maintsSnap, attsSnap, assetsSnap] =
+      await Promise.all([
+        getDocs(collection(db, 'asset_locks')),
+        getDocs(collection(db, 'loans')),
+        getDocs(collection(db, 'schedules')),
+        getDocs(collection(db, 'maintenances')),
+        getDocs(collection(db, 'attendances')),
+        getDocs(collection(db, 'assets')),
+      ]);
+
+    const delDocSafe = async (colName: string, id: string) => {
+      try {
+        await deleteDoc(doc(db, colName, id));
+        result.deleted += 1;
+      } catch {
+        // Ignore individual delete failure
+      }
+    };
+
+    for (const d of locksSnap.docs) {
+      await delDocSafe('asset_locks', d.id);
+    }
+    for (const d of loansSnap.docs) {
+      if (!incomingLoanIds.has(d.id)) await delDocSafe('loans', d.id);
+    }
+    for (const d of schedulesSnap.docs) {
+      if (!incomingScheduleIds.has(d.id)) await delDocSafe('schedules', d.id);
+    }
+    for (const d of maintsSnap.docs) {
+      if (!incomingMaintIds.has(d.id)) await delDocSafe('maintenances', d.id);
+    }
+    for (const d of attsSnap.docs) {
+      if (!incomingAttIds.has(d.id)) await delDocSafe('attendances', d.id);
+    }
+    for (const d of assetsSnap.docs) {
+      if (!incomingAssetIds.has(d.id)) await delDocSafe('assets', d.id);
+    }
+  }
+
+  // 3. Restore Users
+  onProgress?.(`Memulihkan data pengguna (${data.users.length})...`);
+  for (let i = 0; i < data.users.length; i += 1) {
+    const u = data.users[i];
+    const targetUid = sanitizeRestoreDocId(u.uid, 'user', i);
+    const displayName = clampStr(u.displayName, 80);
+    if (!displayName) {
+      recordError(`User baris ${i + 1}: nama kosong.`);
+      continue;
+    }
+    const rawRole = String(u.role || 'pengguna') as SystemRole;
+    const role: SystemRole = ALLOWED_ROLES.has(rawRole) ? rawRole : 'pengguna';
+    const isSelf = targetUid === adminUid;
+    const safeRole: SystemRole = isSelf ? 'admin' : role;
+    const safeActive = isSelf ? true : u.active !== false;
+    const nisn = clampStr(u.nisn, 30);
+    const nis = clampStr(u.nis, 30);
+    const idNumber = clampStr(u.idNumber, 40) || nis || nisn;
+
+    try {
+      const userRef = doc(db, 'users', targetUid);
+      const existingSnap = await getDoc(userRef);
+      if (existingSnap.exists()) {
+        await updateDoc(userRef, {
+          displayName,
+          username: sanitizeUsername(u.username),
+          role: safeRole,
+          unit: clampStr(u.unit, 60),
+          idNumber,
+          nisn,
+          nis,
+          birthPlace: clampStr(u.birthPlace, 60),
+          birthDate: clampStr(u.birthDate, 20),
+          bio: clampStr(u.bio, 240),
+          active: safeActive,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(userRef, {
+          uid: targetUid,
+          displayName,
+          username: sanitizeUsername(u.username),
+          role: safeRole,
+          unit: clampStr(u.unit, 60),
+          idNumber,
+          nisn,
+          nis,
+          birthPlace: clampStr(u.birthPlace, 60),
+          birthDate: clampStr(u.birthDate, 20),
+          bio: clampStr(u.bio, 240),
+          active: safeActive,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (safeRole === 'admin') {
+        const admSnap = await getDoc(doc(db, 'admins', targetUid));
+        if (!admSnap.exists()) {
+          await setDoc(doc(db, 'admins', targetUid), {
+            uid: targetUid,
+            grantedBy: adminUid,
+            createdAt: serverTimestamp(),
+          });
+        }
+      }
+      restoredUserIds.add(targetUid);
+      result.users += 1;
+    } catch (err) {
+      recordError(`User "${displayName}": ${err instanceof Error ? err.message : 'gagal'}`);
+    }
+  }
+
+  // 4. Restore Assets (Inventaris) — build lookup maps for Loans & Maintenances
+  onProgress?.(`Memulihkan inventaris aset (${data.assets.length})...`);
+  const assetIdLookup = new Map<string, string>();
+  const assetCodeLookup = new Map<string, string>();
+  const existingAssetsSnap = await getDocs(
+    query(collection(db, 'assets'), where('labScope', '==', 'smkn1sambeng'))
+  );
+  existingAssetsSnap.docs.forEach((d) => {
+    assetIdLookup.set(d.id, d.id);
+    const code = clampStr(d.data().code, 50).toLowerCase();
+    if (code) assetCodeLookup.set(code, d.id);
+  });
+
+  for (let i = 0; i < data.assets.length; i += 1) {
+    const a = data.assets[i];
+    const targetId = sanitizeRestoreDocId(a.id, 'asset', i);
+    const code = clampStr(a.code, 50);
+    const name = clampStr(a.name, 100);
+    if (!code || !name) {
+      recordError(`Aset baris ${i + 1}: kode atau nama kosong.`);
+      continue;
+    }
+    const category: AssetCategory = ALLOWED_ASSET_CATEGORIES.has(a.category)
+      ? a.category
+      : 'Lainnya';
+    const condition: AssetCondition = ALLOWED_ASSET_CONDITIONS.has(a.condition)
+      ? a.condition
+      : 'Baik';
+    const brand = clampStr(a.brand, 80) || '-';
+    const location = clampStr(a.location, 100) || 'Lab Komputer';
+    const fundingSource = clampStr(a.fundingSource, 80);
+    const rawYear = Number(a.procurementYear);
+    const procurementYear =
+      Number.isFinite(rawYear) && rawYear >= 1990 && rawYear <= 2100
+        ? rawYear
+        : new Date().getFullYear();
+    const nextMaintenanceDate = clampStr(a.nextMaintenanceDate, 20);
+
+    try {
+      const assetRef = doc(db, 'assets', targetId);
+      const existingSnap = await getDoc(assetRef);
+      if (existingSnap.exists()) {
+        await updateDoc(assetRef, {
+          code,
+          name,
+          category,
+          brand,
+          condition,
+          location,
+          fundingSource,
+          procurementYear,
+          nextMaintenanceDate,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(assetRef, {
+          code,
+          name,
+          category,
+          brand,
+          condition,
+          location,
+          fundingSource,
+          procurementYear,
+          nextMaintenanceDate,
+          labScope: 'smkn1sambeng',
+          createdBy: adminUid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      if (a.id) assetIdLookup.set(String(a.id), targetId);
+      assetIdLookup.set(targetId, targetId);
+      assetCodeLookup.set(code.toLowerCase(), targetId);
+      restoredAssetIds.add(targetId);
+      result.assets += 1;
+    } catch (err) {
+      recordError(`Aset "${code}": ${err instanceof Error ? err.message : 'gagal'}`);
+    }
+  }
+
+  // 5. Restore Loans (closed/pending first, active Disetujui/Dipinjam last to respect asset_locks)
+  onProgress?.(`Memulihkan transaksi peminjaman (${data.loans.length})...`);
+  const orderedLoans = [...data.loans].sort((a, b) => {
+    const aActive = a.status === 'Disetujui' || a.status === 'Dipinjam' ? 1 : 0;
+    const bActive = b.status === 'Disetujui' || b.status === 'Dipinjam' ? 1 : 0;
+    return aActive - bActive;
+  });
+
+  for (let i = 0; i < orderedLoans.length; i += 1) {
+    const l = orderedLoans[i];
+    const targetId = sanitizeRestoreDocId(l.id, 'loan', i);
+    const resolvedAssetId =
+      assetIdLookup.get(String(l.assetId || '')) ||
+      assetCodeLookup.get(clampStr(l.assetCode, 50).toLowerCase()) ||
+      '';
+    if (!resolvedAssetId) {
+      recordError(`Peminjaman "${l.assetCode || targetId}": aset tidak ditemukan.`);
+      continue;
+    }
+
+    const assetCode = clampStr(l.assetCode, 50) || '-';
+    const assetName = clampStr(l.assetName, 100) || assetCode;
+    const borrowerName = clampStr(l.borrowerName, 80) || 'Peminjam';
+    const borrowerRole: PersonRole = ALLOWED_PERSON_ROLES.has(l.borrowerRole)
+      ? l.borrowerRole
+      : 'Siswa';
+    const unit = clampStr(l.unit, 60) || '-';
+    const borrowDate = clampStr(l.borrowDate, 20) || todayIsoFallback();
+    const returnDate = clampStr(l.returnDate, 20) || borrowDate;
+    const lessonPeriod = clampStr(l.lessonPeriod, 40);
+    const borrowTime = clampStr(l.borrowTime, 10);
+    const returnTime = clampStr(l.returnTime, 10);
+    const purpose = clampStr(l.purpose, 240) || 'Peminjaman perangkat';
+    const status: LoanStatus = ALLOWED_LOAN_STATUSES.has(l.status) ? l.status : 'Menunggu';
+    const notes = clampStr(l.notes, 240);
+
+    try {
+      const loanRef = doc(db, 'loans', targetId);
+      const lockRef = doc(db, 'asset_locks', resolvedAssetId);
+      const [existingSnap, existingLockSnap] = await Promise.all([
+        getDoc(loanRef),
+        getDoc(lockRef),
+      ]);
+
+      if (existingSnap.exists()) {
+        const existingData = existingSnap.data();
+        const existingAssetId = String(existingData.assetId || resolvedAssetId);
+        const targetLockRef = doc(db, 'asset_locks', existingAssetId);
+        const batch = writeBatch(db);
+        batch.update(loanRef, {
+          status,
+          notes,
+          returnDate,
+          updatedAt: serverTimestamp(),
+        });
+        if (status === 'Disetujui' || status === 'Dipinjam') {
+          batch.set(targetLockRef, {
+            assetId: existingAssetId,
+            loanId: targetId,
+            requesterId: String(existingData.requesterId || adminUid),
+            status,
+            labScope: 'smkn1sambeng',
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          const curLock = await getDoc(targetLockRef);
+          if (curLock.exists() && curLock.data().loanId === targetId) {
+            batch.delete(targetLockRef);
+          }
+        }
+        await batch.commit();
+      } else {
+        // Note: rules require !exists(/asset_locks/$(assetId)) when creating a loan.
+        // If an older lock sits on the asset while we're restoring an active loan, skip lock conflict safely.
+        if (existingLockSnap.exists() && (status === 'Menunggu' || status === 'Dikembalikan' || status === 'Ditolak')) {
+          recordError(
+            `Peminjaman "${assetCode}" (${borrowerName}): aset sedang terkunci oleh peminjaman aktif lain.`
+          );
+          continue;
+        }
+        if (existingLockSnap.exists()) {
+          await deleteDoc(lockRef);
+        }
+
+        await setDoc(loanRef, {
+          assetId: resolvedAssetId,
+          assetCode,
+          assetName,
+          requesterId: adminUid,
+          borrowerName,
+          borrowerRole,
+          unit,
+          borrowDate,
+          returnDate,
+          lessonPeriod,
+          borrowTime,
+          returnTime,
+          purpose,
+          status: 'Menunggu',
+          notes,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        if (status !== 'Menunggu') {
+          const batch = writeBatch(db);
+          batch.update(loanRef, {
+            status,
+            notes,
+            returnDate,
+            updatedAt: serverTimestamp(),
+          });
+          if (status === 'Disetujui' || status === 'Dipinjam') {
+            batch.set(lockRef, {
+              assetId: resolvedAssetId,
+              loanId: targetId,
+              requesterId: adminUid,
+              status,
+              labScope: 'smkn1sambeng',
+              updatedAt: serverTimestamp(),
+            });
+          }
+          await batch.commit();
+        }
+      }
+
+      restoredLoanIds.add(targetId);
+      result.loans += 1;
+    } catch (err) {
+      recordError(`Peminjaman "${assetCode}": ${err instanceof Error ? err.message : 'gagal'}`);
+    }
+  }
+
+  // 6. Restore Schedules (Aula & Multimedia)
+  onProgress?.(`Memulihkan jadwal Aula & Multimedia (${data.schedules.length})...`);
+  for (let i = 0; i < data.schedules.length; i += 1) {
+    const s = data.schedules[i];
+    const targetId = sanitizeRestoreDocId(s.id, 'sched', i);
+    const activity = clampStr(s.activity, 120);
+    if (!activity) {
+      recordError(`Jadwal baris ${i + 1}: nama kegiatan kosong.`);
+      continue;
+    }
+    const venue: ScheduleVenue = ALLOWED_SCHEDULE_VENUES.has(s.venue) ? s.venue : 'Aula';
+    const date = clampStr(s.date, 20) || todayIsoFallback();
+    const endDate = clampStr(s.endDate, 20) || date;
+    const startTime = clampStr(s.startTime, 10) || '07:00';
+    const endTime = clampStr(s.endTime, 10) || '09:00';
+    const lessonPeriod = clampStr(s.lessonPeriod, 40);
+    const setupType = clampStr(s.setupType, 60) || 'Reguler / KBM';
+    const rawCount = Number(s.participantCount);
+    const participantCount =
+      Number.isFinite(rawCount) && rawCount >= 0 && rawCount <= 10000 ? rawCount : 0;
+    const equipmentNeeds = clampStr(s.equipmentNeeds, 240);
+    const notes = clampStr(s.notes, 300);
+    const adminNotes = clampStr(s.adminNotes, 300);
+    const requesterName = clampStr(s.requesterName, 80) || 'Pemohon';
+    const requesterRole: PersonRole = ALLOWED_PERSON_ROLES.has(s.requesterRole)
+      ? s.requesterRole
+      : 'Guru';
+    const unit = clampStr(s.unit, 60) || '-';
+    const status: ScheduleStatus = ALLOWED_SCHEDULE_STATUSES.has(s.status)
+      ? s.status
+      : 'Menunggu';
+
+    try {
+      const schedRef = doc(db, 'schedules', targetId);
+      const existingSnap = await getDoc(schedRef);
+      if (existingSnap.exists()) {
+        await updateDoc(schedRef, {
+          venue,
+          status,
+          date,
+          endDate,
+          startTime,
+          endTime,
+          lessonPeriod,
+          activity,
+          setupType,
+          participantCount,
+          equipmentNeeds,
+          notes,
+          adminNotes,
+          unit,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(schedRef, {
+          venue,
+          date,
+          endDate,
+          startTime,
+          endTime,
+          lessonPeriod,
+          activity,
+          setupType,
+          participantCount,
+          equipmentNeeds,
+          notes,
+          adminNotes: '',
+          requesterId: adminUid,
+          requesterName,
+          requesterRole,
+          unit,
+          status: 'Menunggu',
+          labScope: 'smkn1sambeng',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        if (status !== 'Menunggu' || adminNotes) {
+          await updateDoc(schedRef, {
+            status,
+            adminNotes,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+      restoredScheduleIds.add(targetId);
+      result.schedules += 1;
+    } catch (err) {
+      recordError(`Jadwal "${activity}": ${err instanceof Error ? err.message : 'gagal'}`);
+    }
+  }
+
+  // 7. Restore Maintenances
+  onProgress?.(`Memulihkan catatan pemeliharaan (${data.maintenances.length})...`);
+  for (let i = 0; i < data.maintenances.length; i += 1) {
+    const m = data.maintenances[i];
+    const targetId = sanitizeRestoreDocId(m.id, 'maint', i);
+    const resolvedAssetId =
+      assetIdLookup.get(String(m.assetId || '')) ||
+      assetCodeLookup.get(clampStr(m.assetCode, 50).toLowerCase()) ||
+      '';
+    if (!resolvedAssetId) {
+      recordError(`Pemeliharaan "${m.assetCode || targetId}": aset tidak ditemukan.`);
+      continue;
+    }
+    const assetCode = clampStr(m.assetCode, 50) || '-';
+    const assetName = clampStr(m.assetName, 100) || assetCode;
+    const issue = clampStr(m.issue, 240) || 'Perawatan perangkat';
+    const actionTaken = clampStr(m.actionTaken, 240);
+    const technicianName = clampStr(m.technicianName, 80) || 'Teknisi Lab';
+    const maintenanceDate = clampStr(m.maintenanceDate, 20) || todayIsoFallback();
+    const status: MaintenanceStatus = ALLOWED_MAINTENANCE_STATUSES.has(m.status)
+      ? m.status
+      : 'Dijadwalkan';
+    const resultingCondition: AssetCondition = ALLOWED_ASSET_CONDITIONS.has(m.resultingCondition)
+      ? m.resultingCondition
+      : 'Baik';
+
+    try {
+      const maintRef = doc(db, 'maintenances', targetId);
+      const existingSnap = await getDoc(maintRef);
+      if (existingSnap.exists()) {
+        await updateDoc(maintRef, {
+          issue,
+          actionTaken,
+          technicianName,
+          maintenanceDate,
+          status,
+          resultingCondition,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(maintRef, {
+          assetId: resolvedAssetId,
+          assetCode,
+          assetName,
+          issue,
+          actionTaken,
+          technicianName,
+          maintenanceDate,
+          status,
+          resultingCondition,
+          createdBy: adminUid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      restoredMaintIds.add(targetId);
+      result.maintenances += 1;
+    } catch (err) {
+      recordError(`Pemeliharaan "${assetCode}": ${err instanceof Error ? err.message : 'gagal'}`);
+    }
+  }
+
+  // 8. Restore Attendances (Absensi)
+  onProgress?.(`Memulihkan data absensi (${data.attendances.length})...`);
+  for (let i = 0; i < data.attendances.length; i += 1) {
+    const a = data.attendances[i];
+    const targetId = sanitizeRestoreDocId(a.id, 'att', i);
+    const visitorName = clampStr(a.visitorName, 80);
+    if (!visitorName) {
+      recordError(`Absensi baris ${i + 1}: nama pengunjung kosong.`);
+      continue;
+    }
+    const date = clampStr(a.date, 20) || todayIsoFallback();
+    const checkInTime = clampStr(a.checkInTime, 10) || '07:00';
+    const checkOutTime = clampStr(a.checkOutTime, 10);
+    const visitorRole: PersonRole = ALLOWED_PERSON_ROLES.has(a.visitorRole)
+      ? a.visitorRole
+      : 'Siswa';
+    const unit = clampStr(a.unit, 60) || '-';
+    const activity = clampStr(a.activity, 120) || 'Kunjungan Lab';
+    const workstation = clampStr(a.workstation, 40);
+    const notes = clampStr(a.notes, 200);
+
+    try {
+      const attRef = doc(db, 'attendances', targetId);
+      const existingSnap = await getDoc(attRef);
+      if (existingSnap.exists()) {
+        await updateDoc(attRef, {
+          checkOutTime,
+          workstation,
+          notes,
+          activity,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(attRef, {
+          userId: adminUid,
+          date,
+          checkInTime,
+          checkOutTime,
+          visitorName,
+          visitorRole,
+          unit,
+          activity,
+          workstation,
+          notes,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      restoredAttIds.add(targetId);
+      result.attendances += 1;
+    } catch (err) {
+      recordError(`Absensi "${visitorName}": ${err instanceof Error ? err.message : 'gagal'}`);
+    }
+  }
+
+  return result;
+}
+
+function todayIsoFallback(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
 }

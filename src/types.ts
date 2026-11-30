@@ -202,6 +202,47 @@ export interface AppDataSnapshot {
   invites?: UserInvite[];
 }
 
+export type RestoreBackupMode = 'merge' | 'replace';
+
+export interface DatabaseBackupPayload {
+  version: 1;
+  app: string;
+  createdAt: string;
+  source: 'app-snapshot' | 'google-sheet' | 'checkpoint';
+  note?: string;
+  branding?: BrandingSettings;
+  googleSheetSettings?: GoogleSheetSettings;
+  data: AppDataSnapshot;
+}
+
+export interface LocalBackupCheckpoint {
+  id: string;
+  label: string;
+  createdAt: string;
+  counts: {
+    users: number;
+    assets: number;
+    loans: number;
+    schedules: number;
+    maintenances: number;
+    attendances: number;
+  };
+  payload: DatabaseBackupPayload;
+}
+
+export interface RestoreBackupResult {
+  users: number;
+  assets: number;
+  loans: number;
+  schedules: number;
+  maintenances: number;
+  attendances: number;
+  settingsUpdated: boolean;
+  deleted: number;
+  skipped: number;
+  errors: string[];
+}
+
 export const ASSET_CATEGORIES: AssetCategory[] = [
   'Komputer',
   'Monitor',

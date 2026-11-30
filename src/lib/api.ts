@@ -1,7 +1,10 @@
 import type {
   AppDataSnapshot,
   BrandingSettings,
+  DatabaseBackupPayload,
   GoogleSheetSettings,
+  RestoreBackupMode,
+  RestoreBackupResult,
   SystemRole,
   UserPrivateInfo,
   UserProfile,
@@ -11,6 +14,7 @@ import {
   getFirestoreBranding,
   getGoogleSheetSettings,
   handleFirebaseApiRequest,
+  restoreDatabaseBackup,
   saveFirestoreBranding,
   saveGoogleSheetSettings,
   signOutFirebase,
@@ -107,6 +111,20 @@ export const googleSheetApi = {
         formatApiError(err, 'Gagal menyimpan pengaturan Google Sheet.'),
         400
       );
+    }
+  },
+};
+
+export const backupApi = {
+  restore: async (
+    payload: DatabaseBackupPayload,
+    mode: RestoreBackupMode,
+    onProgress?: (msg: string) => void
+  ): Promise<RestoreBackupResult> => {
+    try {
+      return await restoreDatabaseBackup(payload, mode, onProgress);
+    } catch (err) {
+      throw new ApiError(formatApiError(err, 'Gagal memulihkan backup database.'), 400);
     }
   },
 };

@@ -961,6 +961,8 @@ export function App() {
                   lastSheetSyncSigRef.current = computeSnapshotSyncSignature(data);
                   setSheetSettings(next);
                 }}
+                onBrandingUpdated={setBranding}
+                onRefresh={refreshSnapshot}
                 onNotify={notify}
               />
             )}
