@@ -1379,7 +1379,7 @@ export async function getGoogleSheetSettings(): Promise<GoogleSheetSettings> {
     }
     const d = snap.data();
     return {
-      sheetUrl: clampStr(d.sheetUrl, 500),
+      sheetUrl: clampStr(d.sheetUrl, 500) || DEFAULT_GOOGLE_SHEET_SETTINGS.sheetUrl,
       webAppUrl: clampStr(d.webAppUrl, 500),
       autoSync: Boolean(d.autoSync),
       lastSyncAt: clampStr(d.lastSyncAt, 40),

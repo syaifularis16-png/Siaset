@@ -14,7 +14,7 @@ export function getLoanRefCode(loanId: string): string {
 
 export function buildLoanQrPayload(loan: Loan): string {
   return JSON.stringify({
-    type: 'SIPALAK_LOAN',
+    type: 'SI-ASET DIGITAL',
     loanId: loan.id,
     refCode: getLoanRefCode(loan.id),
     code: loan.assetCode,

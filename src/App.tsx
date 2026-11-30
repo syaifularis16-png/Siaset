@@ -23,6 +23,7 @@ import { authApi, formatApiError, googleSheetApi } from './lib/api';
 import { auth } from './lib/firebase';
 import {
   computeSnapshotSyncSignature,
+  extractSpreadsheetId,
   syncSnapshotToGoogleSheet,
 } from './lib/googleSheetSync';
 import { getUserScheduleConflictNotifications } from './lib/scheduleConflicts';
@@ -37,6 +38,7 @@ import {
 } from './lib/firebaseBackend';
 import {
   DEFAULT_BRANDING,
+  DEFAULT_GOOGLE_SHEET_ID,
   DEFAULT_GOOGLE_SHEET_SETTINGS,
   type AppDataSnapshot,
   type BrandingSettings,
@@ -342,11 +344,19 @@ export function App() {
     let cancelled = false;
     const timer = setTimeout(async () => {
       try {
-        const res = await syncSnapshotToGoogleSheet(sheetSettings.webAppUrl, data);
+        const targetId = extractSpreadsheetId(sheetSettings.sheetUrl) || DEFAULT_GOOGLE_SHEET_ID;
+        const res = await syncSnapshotToGoogleSheet(
+          sheetSettings.webAppUrl,
+          data,
+          branding,
+          targetId
+        );
         if (cancelled) return;
         lastSheetSyncSigRef.current = sig;
+        const resolvedSheetUrl = sheetSettings.sheetUrl || res.sheetUrl || '';
         const saved = await googleSheetApi.update({
           ...sheetSettings,
+          sheetUrl: resolvedSheetUrl,
           lastSyncAt: res.syncedAt,
         });
         if (!cancelled) setSheetSettings(saved);
@@ -359,7 +369,7 @@ export function App() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [profileUid, isAdmin, sheetSettings, data]);
+  }, [profileUid, isAdmin, sheetSettings, data, branding]);
 
   const refreshSnapshot = useCallback(async () => {
     if (!profileUid || liveSnapshotActiveRef.current) return;

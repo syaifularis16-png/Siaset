@@ -1,19 +1,40 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   Code2,
   Copy,
+  Database,
   Download,
   ExternalLink,
+  Eye,
   FileSpreadsheet,
+  LogOut,
   Printer,
   RefreshCw,
   X,
 } from 'lucide-react';
 import { googleSheetApi } from '../lib/api';
-import { buildCodeGsScript, syncSnapshotToGoogleSheet } from '../lib/googleSheetSync';
+import {
+  buildCodeGsScript,
+  buildDatabaseSheetsMap,
+  extractSpreadsheetId,
+  normalizeSpreadsheetUrl,
+  syncSnapshotToGoogleSheet,
+} from '../lib/googleSheetSync';
+import {
+  connectGoogleSheetsAccount,
+  disconnectGoogleSheetsAccount,
+  getGoogleSheetsSession,
+  inspectGoogleSpreadsheet,
+  readGoogleSheetTabRows,
+  resolveTargetSpreadsheetId,
+  subscribeGoogleSheetsAuth,
+  type GoogleSpreadsheetInfo,
+} from '../lib/googleSheetsApi';
 import {
   DEFAULT_BRANDING,
+  DEFAULT_GOOGLE_SHEET_ID,
   DEFAULT_GOOGLE_SHEET_SETTINGS,
   todayIsoDate,
   toLocalIsoDate,
@@ -81,29 +102,61 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
   const [showCodeGs, setShowCodeGs] = useState(false);
   const [copiedCodeGs, setCopiedCodeGs] = useState(false);
 
+  // Direct Google Sheets API (Client-Side OAuth) State
+  const [gsSession, setGsSession] = useState(() => getGoogleSheetsSession());
+  const [connectingGoogle, setConnectingGoogle] = useState(false);
+  const [inspectingSheet, setInspectingSheet] = useState(false);
+  const [sheetInfo, setSheetInfo] = useState<GoogleSpreadsheetInfo | null>(null);
+  const [selectedPreviewTab, setSelectedPreviewTab] = useState<string>('');
+  const [previewRows, setPreviewRows] = useState<string[][]>([]);
+  const [loadingPreviewTab, setLoadingPreviewTab] = useState(false);
+  const [confirmDirectSyncOpen, setConfirmDirectSyncOpen] = useState(false);
+  const [directSyncing, setDirectSyncing] = useState(false);
+
   useEffect(() => {
     setSheetUrl(sheetSettings.sheetUrl);
     setWebAppUrl(sheetSettings.webAppUrl);
     setAutoSync(sheetSettings.autoSync);
   }, [sheetSettings]);
 
-  const generatedCodeGs = useMemo(() => buildCodeGsScript(sheetUrl), [sheetUrl]);
+  useEffect(() => {
+    return subscribeGoogleSheetsAuth(() => {
+      setGsSession(getGoogleSheetsSession());
+    });
+  }, []);
+
+  const targetSpreadsheetId = useMemo(() => resolveTargetSpreadsheetId(sheetUrl), [sheetUrl]);
+  const resolvedSheetEditUrl = useMemo(
+    () => normalizeSpreadsheetUrl(sheetUrl || DEFAULT_GOOGLE_SHEET_ID),
+    [sheetUrl]
+  );
+  const generatedCodeGs = useMemo(() => buildCodeGsScript(resolvedSheetEditUrl), [resolvedSheetEditUrl]);
   const webAppLooksLikeSpreadsheet = /^https:\/\/docs\.google\.com\/spreadsheets\//i.test(
     webAppUrl.trim()
   );
+
+  const databaseTableSummary = useMemo(() => {
+    const map = buildDatabaseSheetsMap(data, branding, targetSpreadsheetId);
+    return Object.entries(map).map(([name, table]) => ({
+      name,
+      count: table.rows.length,
+    }));
+  }, [data, branding, targetSpreadsheetId]);
 
   const handleSaveSheetSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingSheet(true);
     try {
+      const normalizedUrl = normalizeSpreadsheetUrl(sheetUrl);
+      setSheetUrl(normalizedUrl);
       const saved = await googleSheetApi.update({
-        sheetUrl: sheetUrl.trim(),
+        sheetUrl: normalizedUrl,
         webAppUrl: webAppUrl.trim(),
         autoSync,
         lastSyncAt: sheetSettings.lastSyncAt,
       });
       onSheetSettingsUpdated?.(saved);
-      onNotify?.('Pengaturan link Google Sheet & Code.gs berhasil disimpan.');
+      onNotify?.('Pengaturan database Google Sheet berhasil disimpan.');
     } catch (err) {
       onNotify?.(
         err instanceof Error ? err.message : 'Gagal menyimpan pengaturan Google Sheet.',
@@ -111,6 +164,128 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
       );
     } finally {
       setSavingSheet(false);
+    }
+  };
+
+  const handleConnectGoogleSheets = async () => {
+    setConnectingGoogle(true);
+    try {
+      const res = await connectGoogleSheetsAccount();
+      setGsSession({ connected: true, email: res.email });
+      onNotify?.(`Terhubung ke Google Sheets sebagai ${res.email}.`);
+      // Safe read-only metadata inspection
+      setInspectingSheet(true);
+      try {
+        const info = await inspectGoogleSpreadsheet(sheetUrl);
+        setSheetInfo(info);
+        if (info.sheets.length > 0) {
+          setSelectedPreviewTab(info.sheets[0].title);
+        }
+      } catch (inspectErr) {
+        onNotify?.(
+          inspectErr instanceof Error
+            ? inspectErr.message
+            : 'Gagal membaca metadata Google Sheet.',
+          'error'
+        );
+      } finally {
+        setInspectingSheet(false);
+      }
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        onNotify?.('Proses masuk Google dibatalkan.', 'error');
+      } else {
+        onNotify?.(
+          err instanceof Error ? err.message : 'Gagal menghubungkan akun Google.',
+          'error'
+        );
+      }
+    } finally {
+      setConnectingGoogle(false);
+    }
+  };
+
+  const handleDisconnectGoogleSheets = async () => {
+    await disconnectGoogleSheetsAccount();
+    setSheetInfo(null);
+    setPreviewRows([]);
+    setSelectedPreviewTab('');
+    onNotify?.('Koneksi akun Google Sheets diputuskan.');
+  };
+
+  const handleInspectSpreadsheet = async (preferredTab?: string) => {
+    setInspectingSheet(true);
+    try {
+      const info = await inspectGoogleSpreadsheet(sheetUrl);
+      setSheetInfo(info);
+      const tabToLoad =
+        preferredTab && info.sheets.some((s) => s.title === preferredTab)
+          ? preferredTab
+          : info.sheets[0]?.title || '';
+      if (tabToLoad) {
+        setSelectedPreviewTab(tabToLoad);
+        setLoadingPreviewTab(true);
+        try {
+          const rows = await readGoogleSheetTabRows(info.spreadsheetId, tabToLoad, 15);
+          setPreviewRows(rows);
+        } finally {
+          setLoadingPreviewTab(false);
+        }
+      }
+      onNotify?.(`Berhasil memeriksa Google Sheet "${info.title}" (${info.sheets.length} tab).`);
+    } catch (err) {
+      onNotify?.(
+        err instanceof Error ? err.message : 'Gagal membaca isi Google Sheet.',
+        'error'
+      );
+    } finally {
+      setInspectingSheet(false);
+    }
+  };
+
+  const handlePreviewTabClick = async (tabTitle: string) => {
+    setSelectedPreviewTab(tabTitle);
+    setLoadingPreviewTab(true);
+    try {
+      const rows = await readGoogleSheetTabRows(targetSpreadsheetId, tabTitle, 15);
+      setPreviewRows(rows);
+    } catch (err) {
+      onNotify?.(
+        err instanceof Error ? err.message : `Gagal memuat isi tab ${tabTitle}.`,
+        'error'
+      );
+    } finally {
+      setLoadingPreviewTab(false);
+    }
+  };
+
+  const handleConfirmDirectDatabaseSync = async () => {
+    setDirectSyncing(true);
+    try {
+      const { syncDatabaseToGoogleSheetApi } = await import('../lib/googleSheetsApi');
+      const result = await syncDatabaseToGoogleSheetApi(sheetUrl, data, branding);
+      const normalizedUrl = normalizeSpreadsheetUrl(result.spreadsheetUrl || result.spreadsheetId);
+      setSheetUrl(normalizedUrl);
+      const saved = await googleSheetApi.update({
+        sheetUrl: normalizedUrl,
+        webAppUrl: webAppUrl.trim(),
+        autoSync,
+        lastSyncAt: result.syncedAt,
+      });
+      onSheetSettingsUpdated?.(saved);
+      setConfirmDirectSyncOpen(false);
+      onNotify?.(
+        `Database lengkap (${result.tabNames.length} tab) berhasil dibuat & disinkronkan ke Google Sheet "${result.title}".`
+      );
+      await handleInspectSpreadsheet('Ringkasan');
+    } catch (err) {
+      onNotify?.(
+        err instanceof Error ? err.message : 'Gagal menulis database ke Google Sheet.',
+        'error'
+      );
+    } finally {
+      setDirectSyncing(false);
     }
   };
 
@@ -122,9 +297,18 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
     }
     setSyncingSheet(true);
     try {
-      const result = await syncSnapshotToGoogleSheet(targetWebAppUrl, data);
+      const result = await syncSnapshotToGoogleSheet(
+        targetWebAppUrl,
+        data,
+        branding,
+        targetSpreadsheetId
+      );
+      const resolvedSheetUrl = normalizeSpreadsheetUrl(
+        extractSpreadsheetId(sheetUrl) ? sheetUrl : result.sheetUrl || DEFAULT_GOOGLE_SHEET_ID
+      );
+      setSheetUrl(resolvedSheetUrl);
       const saved = await googleSheetApi.update({
-        sheetUrl: sheetUrl.trim(),
+        sheetUrl: resolvedSheetUrl,
         webAppUrl: targetWebAppUrl,
         autoSync,
         lastSyncAt: result.syncedAt,
@@ -152,6 +336,19 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
     } catch {
       onNotify?.('Gagal menyalin otomatis. Silakan blok dan salin kode secara manual.', 'error');
     }
+  };
+
+  const handleDownloadCodeGs = () => {
+    const blob = new Blob([generatedCodeGs], { type: 'text/plain;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'Code.gs';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    onNotify?.('File Code.gs berhasil diunduh.');
   };
 
   const applyPreset = (preset: 'ALL' | 'TODAY' | 'WEEK' | 'MONTH') => {
@@ -527,21 +724,26 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
         ))}
       </div>
 
-      {/* Google Sheet & Code.gs Auto-Sync Panel (Admin Only) */}
+      {/* Google Sheet Database & Code.gs Sync Panel (Admin Only) */}
       {isAdmin && (
         <div className="bg-white rounded-2xl border border-emerald-200/90 p-5 space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-start gap-3">
               <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
-                <FileSpreadsheet className="w-5 h-5" />
+                <Database className="w-5 h-5" />
               </div>
               <div>
                 <h3 className="font-bold text-slate-900 text-sm">
-                  Sinkronisasi Otomatis ke Google Sheet (Code.gs)
+                  Database Google Sheet (Semua Tabel Aplikasi)
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Pasang link Google Sheet dan URL Web App dari Code.gs agar data Users, Inventaris,
-                  Peminjaman, Aula &amp; Multimedia, Pemeliharaan, dan Absensi masuk otomatis.
+                  Menampung seluruh database aplikasi (Users, Undangan_User, Inventaris,
+                  Peminjaman, Kunci_Aset, Aula_Multimedia, Pemeliharaan, Absensi, Pengaturan, dan
+                  Ringkasan) ke ID Spreadsheet{' '}
+                  <span className="font-mono font-semibold text-slate-700">
+                    {targetSpreadsheetId}
+                  </span>
+                  .
                 </p>
               </div>
             </div>
@@ -551,41 +753,206 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
               className="px-3.5 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer self-start sm:self-auto shrink-0"
             >
               <Code2 className="w-4 h-4 text-emerald-700" />
-              {showCodeGs ? 'Sembunyikan Code.gs' : 'Lihat & Salin Code.gs'}
+              {showCodeGs ? 'Sembunyikan Code.gs' : 'Opsional: Code.gs'}
             </button>
+          </div>
+
+          {/* Direct Google Sheets OAuth Connection Box */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-4 space-y-3">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div>
+                <div className="text-xs font-bold text-slate-800 flex items-center gap-2">
+                  <FileSpreadsheet className="w-4 h-4 text-emerald-700" />
+                  Koneksi Langsung Google Sheets (Tanpa Salin Code.gs)
+                </div>
+                <p className="text-[11px] text-slate-600 mt-0.5">
+                  {gsSession.connected
+                    ? `Terhubung sebagai ${gsSession.email}. Siap membaca atau membangun semua tab database ke Google Sheet.`
+                    : 'Masuk dengan akun Google yang memiliki akses Editor ke Google Sheet tersebut untuk membangun dan menyinkronkan semua tabel database.'}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {!gsSession.connected ? (
+                  <button
+                    type="button"
+                    disabled={connectingGoogle}
+                    onClick={handleConnectGoogleSheets}
+                    className="inline-flex items-center gap-2.5 px-4 py-2 rounded-lg bg-white border border-[#747775] hover:bg-[#f8f9fa] disabled:opacity-60 text-[#1f1f1f] text-xs font-medium shadow-xs cursor-pointer transition-colors"
+                  >
+                    <svg
+                      version="1.1"
+                      xmlns="http://www.w3.org/2000/svg"
+                      viewBox="0 0 48 48"
+                      className="w-4 h-4 block shrink-0"
+                    >
+                      <path
+                        fill="#EA4335"
+                        d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
+                      />
+                      <path
+                        fill="#4285F4"
+                        d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
+                      />
+                      <path
+                        fill="#FBBC05"
+                        d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
+                      />
+                      <path
+                        fill="#34A853"
+                        d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
+                      />
+                      <path fill="none" d="M0 0h48v48H0z" />
+                    </svg>
+                    <span>{connectingGoogle ? 'Menghubungkan...' : 'Sign in with Google'}</span>
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      disabled={inspectingSheet}
+                      onClick={() => void handleInspectSpreadsheet()}
+                      className="px-3 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-60 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                      {inspectingSheet ? 'Memeriksa...' : 'Cek & Pratinjau Sheet'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={directSyncing}
+                      onClick={() => setConfirmDirectSyncOpen(true)}
+                      className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Database className="w-3.5 h-3.5" />
+                      Bangun &amp; Sinkronkan Database
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDisconnectGoogleSheets}
+                      className="px-2.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-rose-50 hover:text-rose-700 text-slate-600 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                      title="Putuskan koneksi Google Sheets"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      Keluar
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* Live Spreadsheet Inspector & Preview */}
+            {gsSession.connected && sheetInfo && (
+              <div className="pt-3 border-t border-slate-200 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="font-semibold text-slate-800">
+                    File: {sheetInfo.title}{' '}
+                    <span className="font-mono font-normal text-slate-500">
+                      ({sheetInfo.sheets.length} tab)
+                    </span>
+                  </div>
+                  <a
+                    href={sheetInfo.spreadsheetUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-emerald-700 hover:text-emerald-800 font-semibold"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    Buka Spreadsheet
+                  </a>
+                </div>
+
+                <div className="flex flex-wrap gap-1.5">
+                  {sheetInfo.sheets.map((tab) => (
+                    <button
+                      key={tab.sheetId}
+                      type="button"
+                      onClick={() => void handlePreviewTabClick(tab.title)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer transition-colors ${
+                        selectedPreviewTab === tab.title
+                          ? 'bg-emerald-600 text-white border-emerald-600'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      {tab.title}
+                    </button>
+                  ))}
+                </div>
+
+                {selectedPreviewTab && (
+                  <div className="rounded-lg border border-slate-200 bg-white overflow-x-auto max-h-56">
+                    {loadingPreviewTab ? (
+                      <div className="p-4 text-xs text-slate-500 text-center">
+                        Memuat isi tab {selectedPreviewTab}...
+                      </div>
+                    ) : previewRows.length === 0 ? (
+                      <div className="p-4 text-xs text-slate-500 text-center">
+                        Tab {selectedPreviewTab} masih kosong.
+                      </div>
+                    ) : (
+                      <table className="w-full text-left text-[11px] border-collapse">
+                        <thead>
+                          <tr className="bg-slate-100 text-slate-700">
+                            {previewRows[0].map((header, idx) => (
+                              <th
+                                key={idx}
+                                className="px-2.5 py-1.5 border-b border-r border-slate-200 font-semibold whitespace-nowrap"
+                              >
+                                {header}
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {previewRows.slice(1).map((row, rIdx) => (
+                            <tr key={rIdx} className="even:bg-slate-50">
+                              {previewRows[0].map((_, cIdx) => (
+                                <td
+                                  key={cIdx}
+                                  className="px-2.5 py-1 border-b border-r border-slate-100 text-slate-700 whitespace-nowrap max-w-[220px] truncate"
+                                >
+                                  {row[cIdx] ?? ''}
+                                </td>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           <form onSubmit={handleSaveSheetSettings} className="space-y-3">
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Link Google Sheet (Opsional)
+                  Link atau ID Google Sheet Database
                 </label>
                 <div className="flex items-center gap-2">
                   <input
-                    type="url"
+                    type="text"
                     value={sheetUrl}
                     onChange={(e) => setSheetUrl(e.target.value)}
-                    placeholder="https://docs.google.com/spreadsheets/d/..."
+                    placeholder={`https://docs.google.com/spreadsheets/d/${DEFAULT_GOOGLE_SHEET_ID}/edit`}
                     className="flex-1 px-3 py-2 rounded-xl border border-slate-200 text-xs font-mono"
                   />
-                  {/^https:\/\/docs\.google\.com\/spreadsheets\/.+/.test(sheetUrl.trim()) && (
-                    <a
-                      href={sheetUrl.trim()}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="px-3 py-2 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-semibold inline-flex items-center gap-1 shrink-0"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      Buka Sheet
-                    </a>
-                  )}
+                  <a
+                    href={resolvedSheetEditUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3 py-2 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-semibold inline-flex items-center gap-1 shrink-0"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    Buka Sheet
+                  </a>
                 </div>
               </div>
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  URL Web App Code.gs (untuk kirim data otomatis)
+                  URL Web App Code.gs (Opsional untuk Auto-Sync Latar Belakang)
                 </label>
                 <input
                   type="url"
@@ -597,16 +964,15 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
                 {webAppLooksLikeSpreadsheet && (
                   <div className="mt-1.5 p-2 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-800 flex flex-wrap items-center justify-between gap-2">
                     <span>
-                      Link spreadsheet tidak bisa dipakai langsung sebagai penerima data. Pasang di
-                      kolom Link Google Sheet, lalu isi kolom ini dengan URL Web App (/exec) dari
-                      Code.gs.
+                      Link spreadsheet tidak bisa dipakai di kolom URL Web App. Pasang di kolom Link
+                      Google Sheet, lalu gunakan tombol <strong>Sign in with Google</strong> di atas
+                      atau deploy Code.gs.
                     </span>
                     <button
                       type="button"
                       onClick={() => {
-                        setSheetUrl(webAppUrl.trim());
+                        setSheetUrl(normalizeSpreadsheetUrl(webAppUrl));
                         setWebAppUrl('');
-                        setShowCodeGs(true);
                       }}
                       className="px-2 py-1 rounded-md bg-amber-100 hover:bg-amber-200 font-semibold text-amber-900 cursor-pointer"
                     >
@@ -626,7 +992,7 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
                     onChange={(e) => setAutoSync(e.target.checked)}
                     className="rounded border-slate-300"
                   />
-                  Sinkronkan otomatis setiap ada perubahan data di aplikasi
+                  Sinkronkan otomatis via Code.gs setiap ada perubahan data di aplikasi
                 </label>
                 {sheetSettings.lastSyncAt && (
                   <div className="text-[11px] text-slate-400">
@@ -644,15 +1010,17 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
                 >
                   {savingSheet ? 'Menyimpan...' : 'Simpan Pengaturan'}
                 </button>
-                <button
-                  type="button"
-                  disabled={syncingSheet || !webAppUrl.trim() || webAppLooksLikeSpreadsheet}
-                  onClick={handleSyncNow}
-                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${syncingSheet ? 'animate-spin' : ''}`} />
-                  {syncingSheet ? 'Menyinkronkan...' : 'Sinkronkan Semua Data Sekarang'}
-                </button>
+                {webAppUrl.trim() && !webAppLooksLikeSpreadsheet && (
+                  <button
+                    type="button"
+                    disabled={syncingSheet}
+                    onClick={handleSyncNow}
+                    className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${syncingSheet ? 'animate-spin' : ''}`} />
+                    {syncingSheet ? 'Menyinkronkan...' : 'Sinkron via Code.gs'}
+                  </button>
+                )}
               </div>
             </div>
           </form>
@@ -661,33 +1029,44 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
             <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-xs font-bold text-slate-800">
-                  Kode Code.gs (Otomatis membuat 6 tab: Users, Inventaris, Peminjaman,
-                  Aula_Multimedia, Pemeliharaan, Absensi)
+                  Kode Code.gs (Target ID: {targetSpreadsheetId} — Ringkasan + 9 tab database)
                 </div>
-                <button
-                  type="button"
-                  onClick={handleCopyCodeGs}
-                  className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  {copiedCodeGs ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-emerald-400" />
-                      Tersalin
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5" />
-                      Salin Code.gs
-                    </>
-                  )}
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleDownloadCodeGs}
+                    className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Unduh Code.gs
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCopyCodeGs}
+                    className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {copiedCodeGs ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                        Tersalin
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        Salin Code.gs
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
               <ol className="text-xs text-slate-600 list-decimal pl-4 space-y-0.5">
                 <li>
-                  Buka Google Sheet Anda → menu <strong>Ekstensi → Apps Script</strong>.
+                  Buka Google Sheet Anda → <strong>Ekstensi → Apps Script</strong>. Kode sudah
+                  otomatis mengarah ke ID <code>{targetSpreadsheetId}</code>.
                 </li>
                 <li>
-                  Hapus isi lama, tempel kode di bawah ini ke <strong>Code.gs</strong>, lalu simpan.
+                  Hapus isi lama, tempel kode di bawah ke <strong>Code.gs</strong>, lalu simpan dan
+                  jalankan fungsi <code>setupSpreadsheet</code> sekali untuk membentuk semua tab.
                 </li>
                 <li>
                   Klik <strong>Deploy → New deployment → Web app</strong> (Execute as:{' '}
@@ -695,7 +1074,8 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
                 </li>
                 <li>
                   Salin URL Web App (<code>https://script.google.com/macros/s/.../exec</code>) ke
-                  kolom <strong>URL Web App Code.gs</strong> di atas, lalu simpan.
+                  kolom <strong>URL Web App Code.gs</strong> di atas jika ingin auto-sync latar
+                  belakang.
                 </li>
               </ol>
               <pre className="p-3 rounded-lg bg-slate-900 text-slate-100 text-[11px] font-mono overflow-x-auto max-h-64 overflow-y-auto">
@@ -703,6 +1083,89 @@ export const ReportsTab: React.FC<ReportsTabProps> = ({
               </pre>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Explicit Confirmation Dialog for Google Sheet Database Mutation */}
+      {confirmDirectSyncOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-lg overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-slate-900 text-sm">
+                    Konfirmasi Tulis Database ke Google Sheet
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Pastikan Anda ingin memperbarui seluruh isi spreadsheet target
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={directSyncing}
+                onClick={() => setConfirmDirectSyncOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3 text-xs text-slate-700">
+              <p className="leading-relaxed">
+                Tindakan ini akan membuat tab yang belum ada, lalu{' '}
+                <strong>menghapus dan menulis ulang</strong> isi dari 10 tab berikut pada Google
+                Sheet ID{' '}
+                <span className="font-mono font-semibold text-slate-900 bg-slate-100 px-1.5 py-0.5 rounded">
+                  {targetSpreadsheetId}
+                </span>
+                :
+              </p>
+
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 grid grid-cols-2 gap-2">
+                <div className="col-span-2 text-[11px] font-semibold text-slate-600 flex items-center justify-between border-b border-slate-200 pb-1.5">
+                  <span>Tab Ringkasan</span>
+                  <span>Formula Live (=COUNTA)</span>
+                </div>
+                {databaseTableSummary.map((item) => (
+                  <div
+                    key={item.name}
+                    className="flex items-center justify-between bg-white px-2.5 py-1.5 rounded-lg border border-slate-200/80"
+                  >
+                    <span className="font-medium text-slate-800">{item.name}</span>
+                    <span className="font-mono font-bold text-emerald-700">
+                      {item.count} baris
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-100 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={directSyncing}
+                onClick={() => setConfirmDirectSyncOpen(false)}
+                className="px-4 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-xs font-semibold text-slate-700 cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={directSyncing}
+                onClick={handleConfirmDirectDatabaseSync}
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${directSyncing ? 'animate-spin' : ''}`} />
+                {directSyncing
+                  ? 'Menulis Database...'
+                  : 'Konfirmasi & Tulis Database'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

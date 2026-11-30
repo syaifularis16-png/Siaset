@@ -15,7 +15,9 @@ import firebaseConfig from '../../firebase-applet-config.json';
 const app = initializeApp(firebaseConfig);
 
 function createFirestoreInstance(): Firestore {
-  const databaseId = firebaseConfig.firestoreDatabaseId;
+  const databaseId =
+    (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
+    'ai-studio-halosarpras-b5780a78-1b76-433c-81f6-c713e83bc61d';
   const transportSettings = {
     experimentalForceLongPolling: true,
     experimentalLongPollingOptions: { timeoutSeconds: 25 },
@@ -53,8 +55,7 @@ export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
-export function getSecondaryAuth() {
-  const name = 'secondary-user-creator';
+export function getSecondaryAuth(name = 'secondary-user-creator') {
   const secondaryApp =
     getApps().find((a) => a.name === name) || initializeApp(firebaseConfig, name);
   return getAuth(secondaryApp);

@@ -12,6 +12,10 @@ export const DEFAULT_BRANDING: BrandingSettings = {
   logoDataUrl: '',
 };
 
+export const DEFAULT_GOOGLE_SHEET_ID = '1oTIjMb9fzfyqj6QhOyzuA9pkkYTcSZGKe2vEhUTCEuw';
+export const DEFAULT_GOOGLE_SHEET_URL =
+  'https://docs.google.com/spreadsheets/d/1oTIjMb9fzfyqj6QhOyzuA9pkkYTcSZGKe2vEhUTCEuw/edit';
+
 export interface GoogleSheetSettings {
   sheetUrl: string;
   webAppUrl: string;
@@ -20,7 +24,7 @@ export interface GoogleSheetSettings {
 }
 
 export const DEFAULT_GOOGLE_SHEET_SETTINGS: GoogleSheetSettings = {
-  sheetUrl: '',
+  sheetUrl: DEFAULT_GOOGLE_SHEET_URL,
   webAppUrl: '',
   autoSync: false,
   lastSyncAt: '',
